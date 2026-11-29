@@ -3537,8 +3537,12 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
                                             section: .pause)
         pauseLockSwitch = settingsRow("锁屏 / 息屏时暂停", on: Tuning.pauseOnLock,
                                       action: #selector(pauseLockChanged(_:)), section: .pause)
-        dynamicLockSwitch = settingsRow("锁屏动态播放（视频）", on: DynamicLockScreen.isEnabled,
-                                        action: #selector(dynamicLockChanged(_:)), section: .pause)
+        // 锁屏动态播放：只有包里真的带锁屏扩展时才显示这个开关，
+        // 否则用户打开它只会让锁屏退回系统壁纸（2026-11-26 用户踩过）
+        if DynamicLockScreen.extensionAvailable {
+            dynamicLockSwitch = settingsRow("锁屏动态播放（视频）", on: DynamicLockScreen.isEnabled,
+                                            action: #selector(dynamicLockChanged(_:)), section: .pause)
+        }
         pauseLowBatterySwitch = settingsRow("低电量模式时暂停", on: Tuning.pauseOnLowBattery,
                                            action: #selector(pauseLowBatteryChanged(_:)),
                                            section: .pause)

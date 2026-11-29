@@ -29,6 +29,23 @@ enum DynamicLockScreen {
         set { UserDefaults.standard.set(newValue, forKey: defaultsKey) }
     }
 
+    /// 锁屏扩展是否真的随包签发。
+    /// 扩展放在 `Contents/Extensions/`（不是系统惯例的 PlugIns），两个位置都查一遍。
+    /// 精简/轻量构建里没有 appex，此时哪怕 isEnabled 为 true 也绝不能走动态分支——
+    /// 否则 `pushLockScreen` 会跳过静态帧，锁屏退回系统默认壁纸（用户 2026-11-26 反馈的正是这个）。
+    static var extensionAvailable: Bool {
+        let fm = FileManager.default
+        let contents = Bundle.main.bundleURL.appendingPathComponent("Contents")
+        for sub in ["Extensions", "PlugIns"] {
+            let dir = contents.appendingPathComponent(sub)
+            if let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil),
+               items.contains(where: { $0.pathExtension == "appex" }) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// 扩展是沙盒进程，读不到 `~/Library/Application Support`，只能读自己的容器。
     static var containerDocs: URL {
         FileManager.default.homeDirectoryForCurrentUser

@@ -484,7 +484,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 动态锁屏开启时：把视频交给扩展由系统在锁屏播放。
         // 这里绝不能再去 setDesktopImageURL —— 那会把用户在系统设置里
         // 选中的扩展壁纸换成静态帧，锁屏立刻失效。
-        if DynamicLockScreen.isEnabled {
+        // 但扩展不在包里（轻量构建）时必须走静态帧，否则锁屏会退回系统默认壁纸。
+        if DynamicLockScreen.isEnabled, DynamicLockScreen.extensionAvailable {
             DynamicLockScreen.deploy(video: video)
             DynamicLockScreen.notifyLibraryChanged()
             return
