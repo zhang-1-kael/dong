@@ -33,6 +33,11 @@ die() { print -u2 "✗ $1"; exit 1 }
 
 ok()   { print "  ✓ $1" }
 bad()  { print "  ✗ $1" }
+
+# 测试构建（install_id 带 qa- 前缀）绝不能签名分发：官网看板会把这类设备数据全部忽略。
+# build.sh 在测试构建时会写入该标记；正式发版请走 zsh package.sh（它以 VW_QA=0 重新编译）。
+[[ -f "$APP/Contents/Resources/QA_BUILD" ]] && \
+  die "这是**测试构建**（install_id 带 qa- 前缀），不能用于发布。请先跑 zsh package.sh 重新编译正式包。"
 warn() { print "  ! $1" }
 
 # ================= 自检模式 =================

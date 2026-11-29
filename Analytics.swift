@@ -324,14 +324,38 @@ final class Analytics {
         try? fm.removeItem(at: idFile)
     }
 
-    /// 首次调用时生成，之后一直用同一个
+    /// 首次调用时生成，之后一直用同一个。
+    ///
+    /// 测试/联调构建（`-D VW_QA_BUILD`，由 `build.sh` 默认开启）生成的编号一律带 `qa-` 前缀，
+    /// 官网看板统计层会直接跳过这类编号，测试想跑多少次都不会污染真实用户数据。
+    /// 正式发版走 `package.sh`（它用 `VW_QA=0` 重新编译），编号仍是普通 UUID。
+    /// 依据：《测试埋点规范-给软件侧》（2026-11-29 官网侧提供）。
     @discardableResult
     private func installID() -> String {
+        #if VW_QA_BUILD
+        let needQA = true
+        #else
+        let needQA = false
+        #endif
+
         if let s = try? String(contentsOf: idFile, encoding: .utf8) {
             let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
-            if t.count >= 8 { return t }
+            if t.count >= 8 {
+                let isQA = t.lowercased().hasPrefix("qa-")
+                // 前缀跟本次构建类型一致才复用；不一致就重新生成。
+                // 这样测试机装了正式包、或正式机跑过测试包，都不会互相污染。
+                if isQA == needQA { return t }
+            }
         }
-        let s = UUID().uuidString
+        // 可选场景标记：VW_QA_TAG=auto → qa-auto-<uuid>，方便区分测试来源
+        var s = ""
+        if needQA {
+            let tag = (ProcessInfo.processInfo.environment["VW_QA_TAG"] ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            s = tag.isEmpty ? "qa-" : "qa-\(tag)-"
+        }
+        s += UUID().uuidString
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         try? s.write(to: idFile, atomically: true, encoding: .utf8)
         return s

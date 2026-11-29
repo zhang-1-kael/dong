@@ -3,7 +3,7 @@
 set -e
 cd "$(dirname "$0")"
 
-./build.sh
+VW_QA=0 ./build.sh
 
 VER=$(plutil -extract CFBundleShortVersionString raw Info.plist)
 BUILD=$(plutil -extract CFBundleVersion raw Info.plist)

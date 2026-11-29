@@ -1,5 +1,10 @@
 #!/bin/zsh
 # 编译打包 App（含内置 ffmpeg，可直接拷给别人）
+#
+# ⚠️ 本脚本默认产出**测试构建**：埋点 install_id 带 `qa-` 前缀，官网看板自动忽略，
+#    用于开发自测 / 联调 / 自动化测试 / 演示机，不会污染真实用户数据。
+#    正式发版请用 `zsh package.sh`（它会以 VW_QA=0 重新编译，编号恢复普通 UUID）。
+#    想手动产出正式构建：VW_QA=0 zsh build.sh
 set -e
 cd "$(dirname "$0")"
 
@@ -7,13 +12,27 @@ APP="build/VideoWallpaper.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/bin"
 
+if [ "${VW_QA:-1}" = "1" ]; then
+  QA_FLAG=(-D VW_QA_BUILD)
+  echo "==> 测试构建（install_id 带 qa- 前缀，官网看板自动忽略）"
+else
+  QA_FLAG=()
+  echo "==> 正式构建（install_id 为普通 UUID）"
+fi
+
 echo "==> 编译 Swift"
-swiftc -O -o "$APP/Contents/MacOS/VideoWallpaper" \
+swiftc -O $QA_FLAG -o "$APP/Contents/MacOS/VideoWallpaper" \
   main.swift Downloader.swift DouyinWebFetcher.swift LockScreen.swift Transcoder.swift LibraryWindow.swift Panel.swift Presets.swift Analytics.swift Updater.swift FrameHealth.swift Tuning.swift PerfectLoopInstaller.swift PlaybackPolicy.swift WebWallpaper.swift Rotation.swift Account.swift SyncEngine.swift SyncCenter.swift AccountUI.swift AccountWindow.swift DynamicLockScreen.swift LibraryOwner.swift \
   -framework Cocoa -framework AVFoundation -framework WebKit -framework Security
 
 echo "==> 组装 App Bundle"
 cp Info.plist "$APP/Contents/Info.plist"
+
+# 测试构建留一个标记文件：sign-notarize.sh 见到它就直接拒绝，防止把 qa 包误发出去
+if [ ${#QA_FLAG[@]} -gt 0 ]; then
+  : > "$APP/Contents/Resources/QA_BUILD"
+fi
+
 if [ -f build/wallpaper.mp4 ]; then
   cp build/wallpaper.mp4 "$APP/Contents/Resources/wallpaper.mp4"
 fi
