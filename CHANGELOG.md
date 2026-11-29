@@ -130,6 +130,30 @@
 - **注意**：验证码只存内存（10 分钟），多实例部署需会话粘性；`MAIL_DEV_ECHO=1` 只能本地用
 - **交接文档**：`Dòng 邮箱真实性修复-交接给官网.md`
 
+### F21.27 · 测试构建埋点加 `qa-` 前缀（官网《测试埋点规范》要求） — 状态：`已改 / 已验证 / 测试包已装机 / 待正式发版带走`
+- **日期**：2026-11-29
+- **需求来源**：官网方《测试埋点规范-给软件侧》——测试/联调的 install_id 一律以 `qa` 开头，官网看板统计层自动跳过，避免测试数据把「装过的电脑」虚高（11-23~29 已两次人工清理，共 100+ 台假设备）。
+- **改动**：
+  1. `Analytics.installID()`：`#if VW_QA_BUILD` 时生成 `qa-<UUID>`；可选环境变量 `VW_QA_TAG=auto` → `qa-auto-<UUID>`（区分测试来源）。**双向纠正**：测试构建读到非 qa 的旧 ID、正式构建读到 qa 的旧 ID，都会重新生成，互不污染。
+  2. `build.sh`：默认 `VW_QA=1` → **日常编译产出测试构建**（自动化/联调不用记任何约定）；`VW_QA=0 zsh build.sh` 才是正式构建。
+  3. `package.sh`：改为 `VW_QA=0 ./build.sh`，正式发版强制普通 UUID。
+  4. `sign-notarize.sh`：见到 `Contents/Resources/QA_BUILD` 标记直接 die，防止有人跳过 package.sh 把 qa 包签出去。
+  5. **修正 F21.26 的扩展检测**：锁屏扩展实际在 `Contents/Extensions/`（不是系统惯例的 `PlugIns/`），`extensionAvailable` 改为两处都查——否则 3.45 这类带扩展的包会被误判成「无扩展」而强制走静态帧。
+- **实测（隔离 VW_SUPPORT_DIR）**：
+  - 测试构建首次启动 → `qa-A2D1C520-…` ✓
+  - 同一目录换正式构建启动 → 纠正为 `86398C59-…` ✓
+  - 同类型再次启动 → 复用同一 ID（稳定）✓
+  - `VW_QA_TAG=auto` → `qa-auto-6299C0B6-…` ✓
+  - 扩展判定：`/Applications/Dòng.app`（3.44，无扩展）→ false；新构建（有 `Contents/Extensions/DongLockScreen.appex`）→ true ✓
+  - `VW_NO_PRESETS=1 zsh build.sh` 产出 `Contents/Resources/QA_BUILD` 标记 ✓
+- **注意**：`build.sh` 行为变了——**默认是测试构建**。正式发版必须走 `zsh package.sh`（或显式 `VW_QA=0 zsh build.sh`）。
+- **装机验证（2026-11-29 19:48）**：
+  - 发现已装 App 是 **3.50/72**，而工作区 `Info.plist` 还停在 3.45/67（v3.45 之后的 8 个提交即 3.46–3.50 的内容，都在工作区，只是没升版本号）。
+  - 为保证不降级，把 `Info.plist` 补到 **3.50 / 72**，再用测试构建装机（`QA_BUILD` 标记在、锁屏扩展在、签名通过）。
+  - 启动后 `install_id`：`8EEB05B0-…`（普通）→ **`qa-8D9CA404-29BF-4217-BD60-78F80091D3BB`** ✓
+  - `analytics/queue.jsonl` 上报后归零（0 字节）→ 数据已成功上报 ✓
+  - 旧 App 备份：`/tmp/Dong_app_before_qa_1795952872`
+
 ### F21.26 · 修「锁屏变成系统默认壁纸」：动态锁屏扩展缺失时强制走静态帧 — 状态：`运行态已恢复 / 代码已改 / 待并入下一版`
 - **日期**：2026-11-26
 - **用户反馈**：锁屏变成原本的系统壁纸了，要求改回「锁屏取一帧静态帧」。
