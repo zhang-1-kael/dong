@@ -196,9 +196,32 @@ function scrypt(password, salt) {
   return crypto.scryptSync(password, salt, 64).toString("hex");
 }
 
-function safeId(id) {
-  // 只留文件名安全字符，防止 ../ 穿越
+/// 老规则：只留文件名安全字符，防止 ../ 穿越。
+/// **它不唯一**——每个非 ASCII 字符都被压成 "_"，「城市.mp4」和「海边.mp4」会撞成同一个 key，
+/// 后传的把先传的覆盖掉（2026-11-30 双端测试实测：3 张壁纸只存下 2 个资产）。
+function legacySafeId(id) {
   return String(id).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120);
+}
+
+/// 现行规则：清洗后如果和原 id 不同，就再拼上原 id 的短哈希，保证一一对应。
+/// 纯 ASCII 的 id 保持原样——历史数据的 key 不变，不用迁移。
+function safeId(id) {
+  const raw = String(id);
+  const safe = legacySafeId(raw);
+  if (safe === raw) return safe;
+  const h = crypto.createHash("sha1").update(raw).digest("hex").slice(0, 8);
+  return `${safe.slice(0, 100)}-${h}`;
+}
+
+/// 按「原始 id」找资产：先找新规则的 key，找不到再退回老规则的 key
+/// （历史资产的 key 是按老规则存的，直接给个哈希过的 id 进来是找不到的）
+async function locateWithLegacy(uid, rawId) {
+  const id = safeId(rawId);
+  const hit = await storage.locate(uid, id).catch(() => null);
+  if (hit) return hit;
+  const legacy = legacySafeId(rawId);
+  if (legacy === id) return null;
+  return storage.locate(uid, legacy).catch(() => null);
 }
 
 function manifestPath(userId) {
@@ -983,7 +1006,8 @@ async function handle(req, res) {
   // ---- 壁纸文件 ----
   const assetMatch = /^\/api\/sync\/asset\/([^/]+)$/.exec(p);
   if (assetMatch) {
-    const id = safeId(decodeURIComponent(assetMatch[1]));
+    const rawId = decodeURIComponent(assetMatch[1]);
+    const id = safeId(rawId);
     if (method === "PUT") {
       const declared = req.headers["x-content-length"] || req.headers["content-length"];
       const size = Number(declared || 0);
@@ -991,7 +1015,7 @@ async function handle(req, res) {
 
       // 覆盖上传时，先算「净增量」再判配额
       const used = await usedBytes(user.id);
-      const existing = await storage.locate(user.id, id).catch(() => null);
+      const existing = await locateWithLegacy(user.id, rawId);
       const replaceBytes = existing && existing.size ? existing.size : 0;
       if (used - replaceBytes + size > user.quotaBytes) return fail(res, 507, "空间不够了");
 
@@ -1007,7 +1031,7 @@ async function handle(req, res) {
       }
     }
     if (method === "GET") {
-      const hit = await storage.locate(user.id, id);
+      const hit = await locateWithLegacy(user.id, rawId);
       if (!hit) return fail(res, 404, "云端没有这个文件");
       if (hit.kind === "url") {
         // 302 给 App 直连对象存储，512MB 不经过本进程
@@ -1028,6 +1052,8 @@ async function handle(req, res) {
     }
     if (method === "DELETE") {
       await storage.del(user.id, id);
+      const legacy = legacySafeId(rawId);
+      if (legacy !== id) await storage.del(user.id, legacy).catch(() => {});
       snapshot.markDirty();
       return send(res, 200, { ok: true });
     }

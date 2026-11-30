@@ -431,6 +431,19 @@ enum SyncEngine {
                 let dest = libraryDir.appendingPathComponent(sanitize(name) + ext)
                 switch AccountAPI.download(token: session.token, id: item.id, to: dest, cancel: cancel) {
                 case .success:
+                    // 下载后必须校验：云端若被同 key 覆盖过，会把别人的内容悄悄落成本地壁纸。
+                    // 对不上就丢掉、这轮算失败，下一轮重来（2026-11-30 双端测试踩到）
+                    if item.kind != "web" {
+                        let want = item.sha256
+                        let got = Self.sha256(of: dest) ?? ""
+                        if !want.isEmpty, want != got {
+                            try? FileManager.default.removeItem(at: dest)
+                            failedIds.insert(item.id)
+                            report.errors.append("\(name)：云端文件校验不一致，已丢弃，稍后重试")
+                            log(support, "下载校验失败 \(item.id)：期望 \(want.prefix(12)) 实际 \(got.prefix(12))")
+                            break
+                        }
+                    }
                     report.downloaded += 1
                     // 下载后校正 mtime，否则下次比较会以为是本地新改的
                     try? FileManager.default.setAttributes(
