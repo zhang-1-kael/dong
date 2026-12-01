@@ -754,6 +754,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        // 调试用：VW_FORCE_PAUSE=1 模拟「暂停标记残留」，再重建一次，验证会不会卡在静止
+        if ProcessInfo.processInfo.environment["VW_FORCE_PAUSE"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                self.isPaused = true          // 人为制造残留：暂停但没有任何原因
+                self.autoPauseReason = nil
+                self.rebuild()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                    let playing = self.players.contains { $0.timeControlStatus == .playing }
+                    let t = self.players.first.map { CMTimeGetSeconds($0.currentTime()) } ?? -1
+                    print(String(format: "[probe] isPaused=%d reason=%@ playing=%d time=%.2fs",
+                                 self.isPaused ? 1 : 0,
+                                 self.autoPauseReason?.rawValue ?? "nil",
+                                 playing ? 1 : 0, t.isFinite ? t : -1))
+                    exit(0)
+                }
+            }
+        }
+
         // 调试用：VW_SYNC_ONCE=1 启动同步跑完就打印结果退出（端到端联调用）
         if ProcessInfo.processInfo.environment["VW_SYNC_ONCE"] != nil {
             var started = false
@@ -1198,9 +1216,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // 换壁纸时保持原来的暂停状态
-        isPaused = wasPaused
+        // 换壁纸时保持原来的暂停状态——但**只认「有明确暂停原因」的那种**。
+        // 暂停标记一旦残留（重建和自动续播撞车、解锁晚到一步），继承下来就再没人恢复，
+        // 用户看到的就是「选了壁纸却是静止的」（2026-12-01 反馈）。
+        isPaused = wasPaused && autoPauseReason != nil
         if isPaused { for p in players { p.pause() } }
+
+        // 兜底：1.2 秒后还没在播、又没有暂停原因，自己纠正一次
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self, self.isShowing, self.currentVideo == url else { return }
+            guard !self.isPaused, self.autoPauseReason == nil else { return }
+            var healed = false
+            for p in self.players where p.timeControlStatus != .playing {
+                p.play()
+                p.rate = Float(Tuning.speed)
+                healed = true
+            }
+            if healed { print("[heal] 壁纸没在播（无暂停原因），已重新 play") }
+        }
 
         // 调试：打印每块屏幕、窗口、视图、图层、视频原始尺寸，核对缩放是否一致
         if ProcessInfo.processInfo.environment["VW_GEOM"] != nil {
@@ -1285,8 +1318,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             windows.append(window)
         }
 
-        // 换壁纸时保持原来的暂停状态（自动暂停期间切到网页壁纸同样要停在暂停态）
-        isPaused = wasPaused
+        // 同上：只继承有原因的暂停
+        isPaused = wasPaused && autoPauseReason != nil
         if isPaused { for w in webViews { w.pauseMedia() } }
     }
 

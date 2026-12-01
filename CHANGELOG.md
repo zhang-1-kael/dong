@@ -1,3 +1,30 @@
+### F21.32 · 修「选了新壁纸后画面静止不动」 — 状态：`已修，已装机`
+
+- **日期**：2026-12-01 15:55
+- **用户反馈**：新加了一个动态视频，悬停预览时是动的（预览播放正常），但选中之后桌面壁纸变成静态不动。
+- **排查**：
+  - 文件本身没问题：ffmpeg 显示 h264 High / 2816×1584 / 60fps / 40.7s；用同样的
+    `AVQueuePlayer + AVPlayerLooper + AVPlayerLayer` 写了个独立探针，`rate=1.0 / status=ready /
+    time 逐秒推进`，能正常播
+  - 系统日志里没有解码失败；`diag.log` 里 `play_stall=0 failed=0`，也没有播放器报错
+  - 但 15:45:20–15:46:43 之间出现 **9 次 `#bind`**（换壁纸时反复重建），最后停在静止
+- **根因**：重建时无条件继承暂停状态：
+  ```swift
+  isPaused = wasPaused              // 旧
+  if isPaused { for p in players { p.pause() } }
+  ```
+  `isPaused` 只在「自动暂停（锁屏/全屏/低电量）」时被置 true，恢复靠 `applyAutoResume`。
+  一旦发生「重建与自动续播撞车」——`wasPaused` 捕获到 true，末尾又写回 true，
+  而 `autoPauseReason` 已被清空——就变成一个**没有原因、也没人恢复**的暂停态：
+  预览是另一个播放器所以照动，桌面这层却停着。重建越频繁（连续点选壁纸）越容易中。
+- **修法**：
+  1. 只继承「有明确暂停原因」的暂停：`isPaused = wasPaused && autoPauseReason != nil`（视频 / 网页两处）
+  2. 重建后 1.2 秒兜底自检：既没暂停、`timeControlStatus` 又不在播就重新 `play()`，并打 `[heal]` 日志
+- **验证**：新增 `VW_FORCE_PAUSE=1` 钩子——人为把 `isPaused` 置 true 且清空原因（复刻卡死态）后重建：
+  - 修复后：`[probe] isPaused=0 reason=nil playing=1 time=2.53s`（自动恢复播放）
+  - 修复前同场景会停在 `playing=0`
+- **装机**：PID 67376，`/Applications/Dòng.app`
+
 ### F21.31 · 3.46 / 68 双端测试包（未发布） — 状态：`已出包，两台装机待测`
 
 - **日期**：2026-11-30 21:15
