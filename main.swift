@@ -423,6 +423,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hoverLeaveSince: Date?
     /// 上一次是悬停自动弹出的时间：这个瞬间的点击别把它关掉
     private var hoverOpenedAt = Date.distantPast
+    /// 双击后的静默期：这段时间内鼠标就算停在图标上也别再自动弹面板，
+    /// 否则"双击打开壁纸库"和"悬停弹面板"会同时发生
+    private var hoverSuppressUntil = Date.distantPast
     /// 桌面有没有被接管。**第一次装默认不接管**：下载完一打开就把别人的壁纸换掉太霸道，
     /// 得他自己点一张才算数（点过之后才记住这个开关）。
     private var isShowing: Bool = {
@@ -595,6 +598,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        // 调试用：VW_STATUSFRAME=1 打印状态栏图标的屏幕坐标（左上原点）后退出
+        if ProcessInfo.processInfo.environment["VW_STATUSFRAME"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+                if let b = self.statusItem?.button, let w = b.window {
+                    let r = w.convertToScreen(b.convert(b.bounds, to: nil))
+                    let h = NSScreen.screens.first?.frame.height ?? 0
+                    print("[status] \(Int(r.minX)),\(Int(h - r.maxY)) \(Int(r.width))x\(Int(r.height))")
+                } else {
+                    print("[status] 没有按钮")
+                }
+                exit(0)
+            }
+        }
+
+        // 调试用：VW_STATUSFRAME=1 打印状态栏图标的屏幕坐标（左上原点）后退出
+        if ProcessInfo.processInfo.environment["VW_STATUSFRAME"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+                if let b = self.statusItem?.button, let w = b.window {
+                    let r = w.convertToScreen(b.convert(b.bounds, to: nil))
+                    let h = NSScreen.screens.first?.frame.height ?? 0
+                    print("[status] \(Int(r.minX)),\(Int(h - r.maxY)) \(Int(r.width))x\(Int(r.height))")
+                } else {
+                    print("[status] 没有按钮")
+                }
+                exit(0)
+            }
+        }
+
         // 调试用：VW_DUMP_MENU=1 时把菜单结构打到标准输出后退出（无屏幕录制权限时验证菜单用）
         if ProcessInfo.processInfo.environment["VW_DUMP_MENU"] != nil {
             func dump(_ menu: NSMenu, _ indent: String) {
@@ -640,6 +671,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rotator = rot
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak rot] in
             rot?.fireLaunchIfNeeded()
+        }
+
+        // 调试用：VW_RIGHT_TEST=1 验证「右键前把悬停面板收掉」
+        if ProcessInfo.processInfo.environment["VW_RIGHT_TEST"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                guard let self, let button = self.statusItem?.button else { return }
+                self.openPanelByHover(button)
+                let beforeShown = self.menuPanel?.isShown ?? false
+                self.prepareForContextMenu()
+                let afterShown = self.menuPanel?.isShown ?? false
+                let suppressed = Date() < self.hoverSuppressUntil
+                print("[right-test] beforePanel=\(beforeShown) afterPanel=\(afterShown) "
+                      + "suppressed=\(suppressed)")
+                exit(0)
+            }
+        }
+
+        // 调试用：VW_DBL_TEST=1 复现「先悬停弹出面板、再双击」的真实顺序
+        if ProcessInfo.processInfo.environment["VW_DBL_TEST"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                guard let self, let button = self.statusItem?.button else { return }
+                // ① 悬停把面板弹出来
+                self.openPanelByHover(button)
+                let beforeShown = self.menuPanel?.isShown ?? false
+                // ② 等过 0.7s 的悬停冷却，模拟用户看了一会儿面板才双击
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                    guard let self else { return }
+                    // ③ 连点两下（currentEvent 为 nil，走间隔判定）
+                    self.statusClicked(button)
+                    self.statusClicked(button)
+                    let suppressed = Date() < self.hoverSuppressUntil
+                    // ④ 等面板收起动画走完，确认最终是关的
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                        guard let self else { return }
+                        let afterShown = self.menuPanel?.isShown ?? false
+                        print("[dbl-test] beforePanel=\(beforeShown) afterPanel=\(afterShown) "
+                              + "suppressed=\(suppressed)")
+                        exit(0)
+                    }
+                }
+            }
         }
 
         // 调试用：VW_ROTATE_TEST=1 自检轮换的偏好读写与「下一张」算法后退出（不碰桌面）
@@ -1477,8 +1549,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 鼠标停住一小会儿再弹：从图标上一划而过（去点别的菜单栏项）不该弹窗
     private func scheduleHoverOpen() {
         cancelHoverOpen()
+        // 双击刚打开过壁纸库：静默期内不再自动弹面板
+        guard Date() >= hoverSuppressUntil else {
+            hoverLog("双击静默期 → 不弹")
+            return
+        }
         guard menuPanel?.isShown != true else { return }
-        hoverLog("enter → 排 0.22s")
+        hoverLog("enter → 排 0.5s")
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             // 到点再确认一次鼠标真的还在图标上（直接算按钮的屏幕矩形，不依赖事件状态）
@@ -1490,7 +1567,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.openPanelByHover(b)
         }
         hoverOpenWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+        // 0.22s 太灵敏：鼠标从菜单栏这边划到那边，路过就弹一下（2026-12-02 用户反馈）
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
     }
 
     private func cancelHoverOpen() {
@@ -1629,17 +1707,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: 自绘面板
 
     @objc private func statusClicked(_ sender: NSStatusBarButton) {
-        // 右键还是给系统菜单（快捷键、折叠列表都还在）
+        // 右键只弹自己的菜单：先把悬停面板立刻收掉，否则菜单和面板会叠在一起
         if NSApp.currentEvent?.type == .rightMouseUp {
+            prepareForContextMenu()
             showSystemMenu()
             return
         }
+        // 「双击打开壁纸库」已撤（2026-12-02）：面板里本来就有「壁纸库」按钮，
+        // 而这个判定（间隔 < 0.45s 也算双击）和「点一下关面板」直接打架 ——
+        // 手快连点两下就被判成双击，弹出一整个壁纸库。点击现在只做一件事：开关面板。
         // 悬停刚自动弹出来的这一下点击，别顺手就把它收掉 ——
         // 用户多半只是手停在图标上习惯性点了一下，期待的是"继续看着面板"
         if menuPanel?.isShown == true, Date().timeIntervalSince(hoverOpenedAt) < 0.7 {
             return
         }
         togglePanel(sender)
+    }
+
+    /// 双击菜单栏图标：先无条件把悬停弹出的面板关掉，再打开壁纸库。
+    /// 用户的诉求很简单 —— 双击时不管面板是不是悬停弹出来的，都必须收掉。
+    /// 强制收起悬停面板：立刻关一次，再在两个时间点兜底检查，
+    /// 防止「面板正在播动画 / 悬停逻辑刚好又弹了一次」导致关不掉。
+    /// 弹右键菜单之前：把悬停面板立刻收掉并进入静默期，
+    /// 保证屏幕上只剩右键菜单，不会和面板叠在一起。
+    private func prepareForContextMenu() {
+        hoverLog("右键 → 先收起悬停面板")
+        cancelHoverOpen()
+        stopHoverCloseWatcher()
+        hoverSuppressUntil = Date().addingTimeInterval(1.5)
+        menuPanel?.dismissImmediately()
+    }
+
+    private func closePanelHard() {
+        cancelHoverOpen()
+        stopHoverCloseWatcher()
+        hoverSuppressUntil = Date().addingTimeInterval(1.5)
+        // 立刻收，不播退场动画：壁纸库窗口马上要盖上来
+        menuPanel?.dismissImmediately()
+
+        for delay in [0.12, 0.35] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self else { return }
+                self.cancelHoverOpen()
+                if self.menuPanel?.isShown == true {
+                    self.hoverLog("兜底再关一次面板")
+                    self.menuPanel?.dismissImmediately()
+                    self.stopHoverCloseWatcher()
+                }
+                self.hoverSuppressUntil = Date().addingTimeInterval(0.9)
+            }
+        }
     }
 
     /// 面板只建一次；悬停和点击走同一条路
