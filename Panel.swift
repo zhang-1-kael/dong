@@ -1626,6 +1626,19 @@ final class MenuPanelController: NSWindowController {
         }
     }
 
+    /// 立刻收起，不播退场动画。
+    /// 右键菜单 / 壁纸库窗口要马上盖上来，留着 0.1s 的收起动画会跟它们叠在一起。
+    func dismissImmediately() {
+        closing = true
+        lastDismiss = Date()
+        removeMonitors()
+        body.stopBadge()
+        window?.alphaValue = 0
+        window?.orderOut(nil)
+        closing = false
+        releaseActivation()
+    }
+
     /// 为了打字把 App 拉到前台了；面板收起来后如果自己没别的窗口，就把焦点还给原来的 App
     private func releaseActivation() {
         guard !activeBeforeShow, NSApp.isActive else { return }
