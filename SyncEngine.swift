@@ -62,19 +62,29 @@ enum SyncEngine {
         var bytesTotal: Int64 = 0
     }
 
+    /// 平台公网入口对**单个请求体**有 20MB 硬限（官网侧实测 15MB 能过、20MB 起 413）。
+    /// 超过这个尺寸不必发：必然 413，而且客户端要卡满 5 分钟超时才放弃、还要重试一次，
+    /// 一张这样的文件能让整轮同步多花 10 分钟（2026-12-02 双端测试实测）。
+    /// 分片上传上线后这个上限会撤掉。
+    static let maxSingleUpload: Int64 = 20 * 1024 * 1024
+
     struct Report {
         var uploaded = 0
         var downloaded = 0
         var removed = 0
+        /// 因为超过单次上传上限而没同步的张数（不算失败）
         var skipped = 0
         var errors: [String] = []
         /// 合并后的顺序（v-xxx / w-xxx）
         var order: [String] = []
         var summary: String {
-            if errors.isEmpty {
-                return "同步完成：上传 \(uploaded) · 下载 \(downloaded) · 删除 \(removed)"
+            var s = "同步完成：上传 \(uploaded) · 下载 \(downloaded) · 删除 \(removed)"
+            if skipped > 0 { s += " · \(skipped) 张超大暂未同步" }
+            if !errors.isEmpty {
+                s = "同步有 \(errors.count) 处没成：\(errors[0])"
+                if skipped > 0 { s += "（另有 \(skipped) 张超大暂未同步）" }
             }
-            return "同步有 \(errors.count) 处没成：\(errors[0])"
+            return s
         }
     }
 
@@ -183,11 +193,13 @@ enum SyncEngine {
 
     /// 纯函数：只决定该做什么，不动磁盘、不发网络。方便单独测。
     static func plan(local: [LocalItem], remote: RemoteManifest, state: SyncState)
-        -> (actions: [Action], merged: [RemoteItem], order: [String]) {
+        -> (actions: [Action], merged: [RemoteItem], order: [String], skipped: [LocalItem]) {
         let byId = Dictionary(uniqueKeysWithValues: local.map { ($0.id, $0) })
         var merged: [RemoteItem] = []
         var actions: [Action] = []
         var handled = Set<String>()
+        /// 超过单次上传上限、这轮不发的（不算失败，下轮还会再看一眼）
+        var skipped: [LocalItem] = []
 
         // 1) 云端已有的
         for r in remote.items {
@@ -225,8 +237,14 @@ enum SyncEngine {
             if l.sha256 == r.sha256 {
                 merged.append(toRemote(l))     // 内容一样，更新一下名字/时间
             } else if l.updatedAt >= r.updatedAt {
-                merged.append(toRemote(l))
-                actions.append(.upload(l))
+                if l.bytes >= maxSingleUpload {
+                    // 本地这份太大传不上去：保留云端旧版，别把清单改成本地这份
+                    skipped.append(l)
+                    merged.append(r)
+                } else {
+                    merged.append(toRemote(l))
+                    actions.append(.upload(l))
+                }
             } else {
                 actions.append(r.kind == "web" ? .addWebStream(r) : .download(r))
                 merged.append(r)
@@ -247,6 +265,10 @@ enum SyncEngine {
                 tomb.updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
                 merged.append(tomb)
                 actions.append(l.kind == "web" ? .removeWebStream(streamId(l.id)) : .deleteLocalFile(nameOf(l)))
+            } else if l.bytes >= maxSingleUpload {
+                // 超大文件：不写进清单（否则别的设备会来下载一个不存在的资产），
+                // 也不发请求，直接记一笔跳过
+                skipped.append(l)
             } else {
                 merged.append(toRemote(l))
                 actions.append(.upload(l))
@@ -256,7 +278,8 @@ enum SyncEngine {
         // 3) 顺序：云端改过就用云端的，否则把本地顺序推上去
         let localOrder = local.map { $0.id }
         let order = remote.rev > state.rev && !remote.order.isEmpty ? remote.order : localOrder
-        return (actions, merged, order)
+        let skippedIds = Set(skipped.map { $0.id })
+        return (actions, merged, order.filter { !skippedIds.contains($0) }, skipped)
     }
 
     private static func nameOf(_ l: LocalItem) -> String {
@@ -301,7 +324,11 @@ enum SyncEngine {
         if aborted() { return .failure(.cancelled) }
 
         let local = snapshot(libraryDir: libraryDir, webStreams: webStreams, support: support, state: &state)
-        let (actions, merged, order) = plan(local: local, remote: remote, state: state)
+        let (actions, merged, order, oversized) = plan(local: local, remote: remote, state: state)
+        for l in oversized {
+            let mb = String(format: "%.1f", Double(l.bytes) / 1048576)
+            log(support, "跳过 \(nameOf(l))：\(mb)MB 超过单次上传上限 20MB（等分片上传）")
+        }
 
         // 上传失败要重试一次：清单里先不写它，免得下次以为已同步
         var failedIds = Set<String>()
@@ -500,9 +527,9 @@ enum SyncEngine {
         for item in finalItems where item.isDeleted && knownBefore.contains(item.id) {
             if item.kind != "web" { AccountAPI.deleteAsset(token: session.token, id: item.id, cancel: cancel) }
         }
-        log(support, "同步结束：上传 \(report.uploaded) 下载 \(report.downloaded) 删除 \(report.removed) 失败 \(report.errors.count)")
+        log(support, "同步结束：上传 \(report.uploaded) 下载 \(report.downloaded) 删除 \(report.removed) 失败 \(report.errors.count) 超大跳过 \(oversized.count)")
         report.order = finalOrder
-        report.skipped = local.count - report.uploaded
+        report.skipped = oversized.count
         return .success(report)
     }
 
