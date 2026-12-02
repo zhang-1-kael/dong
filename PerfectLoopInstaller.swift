@@ -42,10 +42,27 @@ final class PerfectLoopInstaller {
             try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: tmp) }
 
-            // 1) 下载安装包
-            self.emit(progress, "正在下载插件包…")
+            // 1) 取得安装包：优先用 App 内置的那份（不依赖网络），没有才去下载。
+            //    内置是主路径——之前走 `releases/latest/download/...`，v3.44/v3.45 发版时漏传了
+            //    这个资产，直链 302 到 v3.45 后 404；再加上不少网络直连 GitHub 会超时，
+            //    用户看到的就是「下载失败，请检查网络后重试」。内置后这步彻底不靠网。
             let zipURL = tmp.appendingPathComponent("plugin.zip")
-            guard self.download(Transcoder.perfectLoopInstallURL, to: zipURL) else {
+            var gotPackage = false
+            if let bundled = Bundle.main.url(forResource: "PerfectLoop-Plugin-Installer",
+                                             withExtension: "zip"),
+               FileManager.default.fileExists(atPath: bundled.path) {
+                self.emit(progress, "正在解压内置插件包…")
+                gotPackage = (try? FileManager.default.copyItem(at: bundled, to: zipURL)) != nil
+            }
+            if !gotPackage {
+                self.emit(progress, "正在下载插件包…")
+                for (i, source) in Transcoder.perfectLoopInstallURLs.enumerated() {
+                    guard !self.cancelled else { self.finishCancelled(finished); return }
+                    if i > 0 { self.emit(progress, "主下载源不可用，正在切换备用源…") }
+                    if self.download(source, to: zipURL) { gotPackage = true; break }
+                }
+            }
+            guard gotPackage else {
                 self.finish(finished, .failure(PerfectLoopInstallError(message: "下载失败，请检查网络后重试")))
                 return
             }
@@ -117,35 +134,38 @@ final class PerfectLoopInstaller {
         PYTHON_REQUIRED=3.11
         export PATH="$HOME_DIR/.local/bin:$PATH"
 
-        # 1/4 uv
-        if [ -x "$UV_BIN" ]; then
-          say "[1/4] Python 环境管理器已就绪"
-        else
-          say "[1/4] 正在安装 Python 环境管理器…"
-          if command -v curl >/dev/null 2>&1; then
-            curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null 2>&1 || fail "环境管理器安装失败，请检查网络"
-          elif command -v wget >/dev/null 2>&1; then
-            wget -qO- https://astral.sh/uv/install.sh | sh >/dev/null 2>&1 || fail "环境管理器安装失败，请检查网络"
-          else
-            fail "系统缺少 curl/wget，无法自动安装"
-          fi
-          [ -x "$UV_BIN" ] || fail "环境管理器未装到预期位置，请重试"
-        fi
-
-        # 2/4 venv + 依赖
-        say "[2/4] 正在准备 Python 环境并下载依赖（约 330 MB）…"
+        # 1/4 Python 环境：优先复用已建好的 venv；否则用系统 python3 直接建。
+        # 不再从 astral.sh 装 uv、也不让 uv 去 GitHub 下载 Python 3.11 ——
+        # 这两步在直连受限的网络下必然超时，是「检查网络」反复失败的真正来源。
         mkdir -p "$(dirname "$VENV_DIR")"
-        if [ ! -x "$VENV_DIR/bin/python3" ]; then
-          "$UV_BIN" venv --python "$PYTHON_REQUIRED" "$VENV_DIR" >/dev/null 2>&1 || \\
-            "$UV_BIN" venv --python python3 "$VENV_DIR" >/dev/null 2>&1 || \\
-            fail "Python 环境创建失败，请检查网络"
+        if [ -x "$VENV_DIR/bin/python3" ]; then
+          say "[1/4] Python 环境已就绪"
+        else
+          say "[1/4] 正在准备 Python 环境…"
+          if [ -x "$UV_BIN" ]; then
+            "$UV_BIN" venv --python "$PYTHON_REQUIRED" "$VENV_DIR" >/dev/null 2>&1 || \\
+              "$UV_BIN" venv --python python3 "$VENV_DIR" >/dev/null 2>&1 || true
+          fi
+          if [ ! -x "$VENV_DIR/bin/python3" ]; then
+            SYS_PY="$(command -v python3 || true)"
+            [ -n "$SYS_PY" ] || fail "系统缺少 python3，请先安装命令行工具（xcode-select --install）后重试"
+            "$SYS_PY" -m venv "$VENV_DIR" >/dev/null 2>&1 || fail "Python 环境创建失败"
+          fi
         fi
         PYTHON="$VENV_DIR/bin/python3"
-        export UV_DEFAULT_INDEX="https://pypi.tuna.tsinghua.edu.cn/simple"
+        [ -x "$PYTHON" ] || fail "Python 环境创建失败"
+        "$PYTHON" -m pip --version >/dev/null 2>&1 || "$PYTHON" -m ensurepip >/dev/null 2>&1 || true
+
+        # 2/4 依赖：统一走清华镜像（国内快）。uv 有就用 uv，没有就用 venv 自带的 pip。
+        say "[2/4] 正在下载依赖（约 200 MB）…"
+        export PIP_INDEX_URL="https://pypi.tuna.tsinghua.edu.cn/simple"
+        export UV_DEFAULT_INDEX="$PIP_INDEX_URL"
+        export PIP_DISABLE_PIP_VERSION_CHECK=1
         install_pkg() {
           local pkg="$1" i
           for i in 1 2 3; do
-            if "$UV_BIN" pip install --python "$PYTHON" "$pkg" >/dev/null 2>&1; then return 0; fi
+            if [ -x "$UV_BIN" ] && "$UV_BIN" pip install --python "$PYTHON" "$pkg" >/dev/null 2>&1; then return 0; fi
+            if "$PYTHON" -m pip install --quiet "$pkg" >/dev/null 2>&1; then return 0; fi
             say "      $pkg 下载第 $i 次未成功，重试…"
             sleep 2
           done

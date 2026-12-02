@@ -100,6 +100,13 @@ for f in BrandMark.png BrandMarkBadge.png BrandMarkMenu.png BrandMarkTemplate.pn
   fi
 done
 
+# PerfectLoop 插件安装包：内置进 App，安装时不再依赖从 GitHub 下载
+# （v3.44/v3.45 发版漏传了 release 资产，加上部分网络直连 GitHub 不通，内置最稳）
+if [ -f PerfectLoop-Plugin-Installer.zip ]; then
+  echo "==> 内置 PerfectLoop 插件包"
+  cp PerfectLoop-Plugin-Installer.zip "$APP/Contents/Resources/PerfectLoop-Plugin-Installer.zip"
+fi
+
 # 摇摆动画帧：图标不再是「整张图转角度」，而是逐帧重绘的真果冻形变
 # 由 ../jelly-anim/export_icons.py 生成，30 帧 = 一个完整来回
 if [ -d icons ] && [ -n "$(ls -A icons 2>/dev/null)" ]; then

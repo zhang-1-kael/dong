@@ -62,6 +62,15 @@ final class Transcoder {
     /// 若日后改到官网下载页，只改这一处即可。
     static let perfectLoopInstallURL =
         "https://github.com/zhang-1-kael/dong/releases/latest/download/PerfectLoop-Plugin-Installer.zip"
+
+    /// 下载候选源，按顺序尝试第一个成功的。
+    /// 兜底固定到 v3.40：v3.44/v3.45 发版时漏传了插件包，latest 直链会 302 到 v3.45 后 404，
+    /// 用户侧表现成「下载失败，请检查网络后重试」，实际是资产缺失。v3.40 的包确认完整。
+    /// 等后续 release 重新带上资产后，第一个源会自动生效，兜底只是不会让它再彻底挂掉。
+    static let perfectLoopInstallURLs: [String] = [
+        perfectLoopInstallURL,
+        "https://github.com/zhang-1-kael/dong/releases/download/v3.40/PerfectLoop-Plugin-Installer.zip",
+    ]
     /// 一键安装说明：App 内自动完成，无需用户解压/右键/重启。
     static let perfectLoopInstallSteps =
         "点上面按钮自动安装（约 330 MB 磁盘 / 340 MB 峰值内存），装完立即生效，无需重启"
