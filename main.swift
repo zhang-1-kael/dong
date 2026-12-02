@@ -423,6 +423,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hoverLeaveSince: Date?
     /// 上一次是悬停自动弹出的时间：这个瞬间的点击别把它关掉
     private var hoverOpenedAt = Date.distantPast
+    /// 上一次点击图标的时间：clickCount 不准时用它兜底判双击
+    private var lastStatusClickAt = Date.distantPast
+    /// 上一次处理双击的时间：双击和「连点两下」两条通路都可能走到同一段逻辑，用它做幂等
+    private var lastDoubleHandled = Date.distantPast
     /// 双击后的静默期：这段时间内鼠标就算停在图标上也别再自动弹面板，
     /// 否则"双击打开壁纸库"和"悬停弹面板"会同时发生
     private var hoverSuppressUntil = Date.distantPast
@@ -1713,9 +1717,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             showSystemMenu()
             return
         }
-        // 「双击打开壁纸库」已撤（2026-12-02）：面板里本来就有「壁纸库」按钮，
-        // 而这个判定（间隔 < 0.45s 也算双击）和「点一下关面板」直接打架 ——
-        // 手快连点两下就被判成双击，弹出一整个壁纸库。点击现在只做一件事：开关面板。
+        // 双击打开壁纸库（用户 2026-12-02 要求保留）。
+        // 判定：系统 clickCount 为主；状态栏按钮上它偶尔两下都给 1（实测），
+        // 所以「距上一次点击 < 0.45s」也认作双击。
+        // 代价：0.45 秒内连点两下会被当成双击 —— 这是双击手势本身的含义，绕不过去。
+        let now = Date()
+        let dblBySystem = (NSApp.currentEvent?.clickCount ?? 1) >= 2
+        // 0.45 秒内第二下也认双击：状态栏按钮的 clickCount 偶尔两下都给 1（实测）
+        let dblByGap = now.timeIntervalSince(lastStatusClickAt) < 0.45
+        lastStatusClickAt = now
+        if dblBySystem || dblByGap {
+            openLibraryByDoubleClick()
+            return
+        }
         // 悬停刚自动弹出来的这一下点击，别顺手就把它收掉 ——
         // 用户多半只是手停在图标上习惯性点了一下，期待的是"继续看着面板"
         if menuPanel?.isShown == true, Date().timeIntervalSince(hoverOpenedAt) < 0.7 {
@@ -1726,6 +1740,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 双击菜单栏图标：先无条件把悬停弹出的面板关掉，再打开壁纸库。
     /// 用户的诉求很简单 —— 双击时不管面板是不是悬停弹出来的，都必须收掉。
+    /// 双击菜单栏图标：先把悬停弹出的面板收掉，再打开壁纸库
+    private func openLibraryByDoubleClick() {
+        guard Date().timeIntervalSince(lastDoubleHandled) > 0.4 else { return }
+        lastDoubleHandled = Date()
+        hoverLog("双击 → 关面板 + 开壁纸库")
+        closePanelHard()
+        showLibrary()
+        // showLibrary 会重扫库、占主线程几百毫秒；静默期从它返回后算，否则面板还会再弹一次
+        hoverSuppressUntil = Date().addingTimeInterval(1.2)
+        Analytics.shared.track("library_open", ["via": "double_click"])
+    }
+
     /// 强制收起悬停面板：立刻关一次，再在两个时间点兜底检查，
     /// 防止「面板正在播动画 / 悬停逻辑刚好又弹了一次」导致关不掉。
     /// 弹右键菜单之前：把悬停面板立刻收掉并进入静默期，
