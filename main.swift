@@ -851,6 +851,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        // 调试用：VW_DOCK_MENU_TEST=1 打印 Dock 右键菜单项后退出
+        if ProcessInfo.processInfo.environment["VW_DOCK_MENU_TEST"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self else { return }
+                let menu = self.applicationDockMenu(NSApp)
+                for item in menu?.items ?? [] {
+                    if item.isSeparatorItem { print("[dockmenu] ---"); continue }
+                    print("[dockmenu] \(item.title) enabled=\(item.isEnabled) "
+                          + "action=\(item.action.map(NSStringFromSelector) ?? "nil")")
+                }
+                print("[dockmenu] videos=\(self.videos.count) index=\(self.index)")
+                exit(0)
+            }
+        }
+
         // 调试用：VW_SYNC_ONCE=1 启动同步跑完就打印结果退出（端到端联调用）
         if ProcessInfo.processInfo.environment["VW_SYNC_ONCE"] != nil {
             var started = false
@@ -1074,6 +1089,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             showLibrary()
         }
         return true
+    }
+
+    /// Dock 图标右键菜单：不用先打开壁纸库就能快速换一张 / 回到库
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu()
+        let next = NSMenuItem(title: "下一张壁纸", action: #selector(nextWallpaperFromDock),
+                              keyEquivalent: "")
+        next.target = self
+        next.isEnabled = videos.count > 1
+        menu.addItem(next)
+        menu.addItem(.separator())
+        let open = NSMenuItem(title: "打开壁纸库", action: #selector(showLibrary),
+                              keyEquivalent: "")
+        open.target = self
+        menu.addItem(open)
+        return menu
+    }
+
+    /// 「下一张壁纸」固定按顺序走，不跟随用户设置的随机轮换——
+    /// 菜单上写的是"下一张"，随机跳一张会让人莫名其妙。
+    @objc private func nextWallpaperFromDock() {
+        guard videos.count > 1 else { return }
+        guard let next = Rotation.nextIndex(current: index, count: videos.count, mode: .sequential),
+              next != index else { return }
+        // 壁纸没开着也没关系：selectWallpaper 会顺手把它打开
+        selectWallpaper(index: next, via: "dock")
     }
 
     func applicationWillTerminate(_ notification: Notification) {
