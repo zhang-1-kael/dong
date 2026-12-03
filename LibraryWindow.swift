@@ -3045,6 +3045,9 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
     private var dockBar: NSView?
     private var dockShield: NSView?
     private var settingsDarkSwitch: NSSwitch?
+    /// 设置里的「极简 / 专业」分段控件 + 下面那行说明
+    private var settingsModeSeg: NSSegmentedControl?
+    private var settingsModeHint: NSTextField?
     /// 账号面板：贴在窗口右下角的卡片（不是独立窗口），首次点开时才创建
     private var accountPanel: AccountPanel?
     private var accountHeight: NSLayoutConstraint?
@@ -3429,6 +3432,37 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
         let title = NSTextField(labelWithString: "设置")
         title.font = .systemFont(ofSize: 13, weight: .semibold)
         stack.addArrangedSubview(title)
+
+        // 界面模式：极简（默认，不占程序坞）/ 专业（显示 Dock 图标，后续细节功能都归这）
+        let appModeRow = NSStackView()
+        appModeRow.orientation = .horizontal
+        appModeRow.alignment = .centerY
+        appModeRow.spacing = 8
+        let appModeLabel = NSTextField(labelWithString: "界面模式")
+        appModeLabel.font = .systemFont(ofSize: 12.5)
+        let appModeSeg = NSSegmentedControl(labels: AppMode.allCases.map(\.title),
+                                            trackingMode: .selectOne,
+                                            target: self,
+                                            action: #selector(appModeChanged(_:)))
+        appModeSeg.selectedSegment = AppMode.current == .pro ? 1 : 0
+        appModeSeg.segmentStyle = .rounded
+        appModeSeg.controlSize = .small
+        settingsModeSeg = appModeSeg
+        let appModeSpacer = NSView()
+        appModeSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        appModeRow.addArrangedSubview(appModeLabel)
+        appModeRow.addArrangedSubview(appModeSpacer)
+        appModeRow.addArrangedSubview(appModeSeg)
+        stack.addArrangedSubview(appModeRow)
+        appModeRow.widthAnchor.constraint(equalToConstant: width - 32).isActive = true
+
+        let appModeHint = NSTextField(labelWithString: AppMode.current.summary)
+        appModeHint.font = .systemFont(ofSize: 10.5)
+        appModeHint.textColor = .secondaryLabelColor
+        appModeHint.lineBreakMode = .byTruncatingTail
+        settingsModeHint = appModeHint
+        stack.addArrangedSubview(appModeHint)
+        appModeHint.widthAnchor.constraint(equalToConstant: width - 32).isActive = true
 
         // 存起来：折叠时要靠它重算弹层高度
         settingsVC = vc
@@ -3994,7 +4028,17 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
         LibraryBackdrop.darkMode = sender.state == .on
     }
 
+    /// 极简 / 专业切换：立刻改激活策略（Dock 图标随之出现或消失），不用重启
+    @objc private func appModeChanged(_ sender: NSSegmentedControl) {
+        let mode: AppMode = sender.selectedSegment == 1 ? .pro : .minimal
+        AppMode.current = mode
+        AppMode.applyPolicy()
+        settingsModeHint?.stringValue = mode.summary
+    }
+
     private func refreshSettingsState() {
+        settingsModeSeg?.selectedSegment = AppMode.current == .pro ? 1 : 0
+        settingsModeHint?.stringValue = AppMode.current.summary
         settingsSwitch?.state = Analytics.shared.isEnabled ? .on : .off
         settingsDarkSwitch?.state = LibraryBackdrop.darkMode ? .on : .off
         pauseFullscreenSwitch?.state = Tuning.pauseOnFullscreen ? .on : .off
@@ -4338,5 +4382,50 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
         if panel.runModal() == .OK {
             delegate?.libraryAdd(urls: panel.urls)
         }
+    }
+}
+
+// MARK: - 界面模式（极简 / 专业）
+
+/// 极简是默认：保持 Dòng 一贯的干净、不打扰（不占程序坞）。
+/// 专业模式会显示程序坞图标，以后新增的"细节功能"也默认归到专业，极简只留核心体验。
+enum AppMode: String, CaseIterable {
+    case minimal
+    case pro
+
+    var title: String {
+        switch self {
+        case .minimal: return "极简"
+        case .pro: return "专业"
+        }
+    }
+
+    /// 一句话说明，设置里跟着切换
+    var summary: String {
+        switch self {
+        case .minimal: return "更清爽：不占程序坞，只留菜单栏图标"
+        case .pro: return "显示程序坞图标，可右键快速换壁纸"
+        }
+    }
+
+    /// 只有专业模式才占程序坞
+    var showsDockIcon: Bool { self == .pro }
+
+    private static let key = "VWMode.mode"
+
+    static var current: AppMode {
+        get { AppMode(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .minimal }
+        set {
+            guard newValue != current else { return }
+            UserDefaults.standard.set(newValue.rawValue, forKey: key)
+            NotificationCenter.default.post(name: changed, object: nil)
+        }
+    }
+
+    static let changed = Notification.Name("VWModeChanged")
+
+    /// 立即把激活策略切到当前模式（切换设置后不用重启）
+    static func applyPolicy() {
+        NSApp.setActivationPolicy(current.showsDockIcon ? .regular : .accessory)
     }
 }

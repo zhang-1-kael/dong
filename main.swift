@@ -851,6 +851,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        // 调试用：VW_MODE_TEST=pro|minimal 强制切换激活策略（不写偏好），验证 Dock 图标出现/消失
+        if let m = ProcessInfo.processInfo.environment["VW_MODE_TEST"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                NSApp.setActivationPolicy(m == "pro" ? .regular : .accessory)
+                print("[mode] forced=\(m) policy=\(NSApp.activationPolicy().rawValue)")
+            }
+        }
+
         // 调试用：VW_DOCK_MENU_TEST=1 打印 Dock 右键菜单项后退出
         if ProcessInfo.processInfo.environment["VW_DOCK_MENU_TEST"] != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
@@ -3224,8 +3232,10 @@ let app = NSApplication.shared
 setvbuf(stdout, nil, _IOLBF, 0)
 let delegate = AppDelegate()
 app.delegate = delegate
-// 常驻程序坞：用户要求打开后能在 Dock 里看到并点回来，而不是只有菜单栏小图标。
-// .regular 会同时保留菜单栏图标（NSStatusItem 照常可用）+ Dock 图标 + Cmd+Tab。
-app.setActivationPolicy(.regular)
+// 激活策略跟着「极简 / 专业」走：
+//   极简（默认）→ .accessory，不占程序坞，只留菜单栏图标
+//   专业        → .regular，显示 Dock 图标 + Cmd+Tab，可右键快速换壁纸
+// 在 run() 之前定好，避免启动瞬间先闪一个 Dock 图标再消失。
+AppMode.applyPolicy()
 installEditMenu()
 app.run()
