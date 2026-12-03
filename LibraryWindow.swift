@@ -2679,6 +2679,7 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
     private weak var shell: NSView?
     private var dockTip: DockTip?
     private var appearanceObserver: NSObjectProtocol?
+    private var modeObserver: NSObjectProtocol?
 
     init(delegate: WallpaperLibraryDelegate) {
         self.delegate = delegate
@@ -2703,10 +2704,15 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
         appearanceObserver = NotificationCenter.default.addObserver(
             forName: LibraryBackdrop.changed, object: nil, queue: .main
         ) { [weak self] _ in self?.applyWindowAppearance() }
+        // 极简 / 专业切换：底栏的「细节功能」跟着出现或收起（两个弹层每次打开都会重建，不用管）
+        modeObserver = NotificationCenter.default.addObserver(
+            forName: AppMode.changed, object: nil, queue: .main
+        ) { [weak self] _ in self?.applyModeVisibility() }
     }
 
     deinit {
         if let appearanceObserver { NotificationCenter.default.removeObserver(appearanceObserver) }
+        if let modeObserver { NotificationCenter.default.removeObserver(modeObserver) }
     }
 
     /// 深浅色切换：窗口和底衬材质一起换；弹层、文字用的都是语义色，跟着自动翻。
@@ -2904,6 +2910,10 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
         pills.setCustomSpacing(10, after: divider)
         pills.translatesAutoresizingMaskIntoConstraints = false
         bar.addSubview(pills)
+
+        // 极简模式藏掉「打开文件夹」「锁屏跟随」：隐藏后 stack 自动收拢，
+        // 底栏从右边继续贴着，不用重算宽度。
+        applyModeVisibility()
 
         // 瀑布流
         let scroller = GalleryScrollView()
@@ -3115,6 +3125,14 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
         autoPill?.setOn(delegate.libraryIsAutostart())
     }
 
+    /// 按当前模式收起底栏里的「细节功能」（打开文件夹 / 锁屏跟随）。
+    /// 切换模式时立即生效，不用重开窗口。
+    private func applyModeVisibility() {
+        let mode = AppMode.current
+        folderPill?.isHidden = !mode.showsFolderButton
+        lockPill?.isHidden = !mode.showsLockSync
+    }
+
     // MARK: 设置弹层（匿名统计 + 更新）
 
     /// 调试用：把设置弹层那块内容画成 PNG（弹层是独立窗口，截不到，只能自己渲染）
@@ -3159,6 +3177,19 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
             try? data.write(to: URL(fileURLWithPath: path))
         }
         print("[settings] shot size=\(v.bounds.size) analytics=\(Analytics.shared.isEnabled)")
+    }
+
+    /// 调试用：把「画面微调」弹层渲染成 PNG（弹层是独立窗口，截不到，只能自己画）
+    func debugSnapshotTuning(to path: String) {
+        let vc = makeTuningController()
+        let v: NSView = vc.view
+        v.layoutSubtreeIfNeeded()
+        guard let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
+        v.cacheDisplay(in: v.bounds, to: rep)
+        if let data = rep.representation(using: .png, properties: [:]) {
+            try? data.write(to: URL(fileURLWithPath: path))
+        }
+        print("[tuning] shot size=\(v.bounds.size) mode=\(AppMode.current.rawValue)")
     }
 
     private func toggleSettings(from anchor: NSView) {
@@ -3274,21 +3305,29 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
             return r
         }
 
-        stack.addArrangedSubview(heading("画面微调"))
-        stack.addArrangedSubview(caption("拖完即走，设置会记住"))
-        stack.addArrangedSubview(caption("实时生效 · 当前这张壁纸", tint: .controlAccentColor))
+        // 播放速度归专业模式（用户 2026-12-03）：极简里 1.00× 就是对的，不给调。
+        // 播放速度没了，「画面微调 / 实时生效」这两句说明也就没对象了，
+        // 极简直接把标题换成「生成设置」，弹层从帧率开始。
+        if AppMode.current.showsPlaybackSpeed {
+            stack.addArrangedSubview(heading("画面微调"))
+            stack.addArrangedSubview(caption("拖完即走，设置会记住"))
+            stack.addArrangedSubview(caption("实时生效 · 当前这张壁纸", tint: .controlAccentColor))
 
-        let speed = sliderRow("播放速度", value: String(format: "%.2f×", Tuning.speed),
-                              min: 0.5, max: 2, current: Tuning.speed,
-                              action: #selector(tuneSpeedChanged(_:)))
-        stack.addArrangedSubview(speed.0)
-        tuneSpeedLabel = speed.1
+            let speed = sliderRow("播放速度", value: String(format: "%.2f×", Tuning.speed),
+                                  min: 0.5, max: 2, current: Tuning.speed,
+                                  action: #selector(tuneSpeedChanged(_:)))
+            stack.addArrangedSubview(speed.0)
+            tuneSpeedLabel = speed.1
 
-        let line = NSBox()
-        line.boxType = .separator
-        stack.addArrangedSubview(line)
-        line.widthAnchor.constraint(equalToConstant: width - 32).isActive = true
-        stack.addArrangedSubview(caption("生成设置 · 重新生成或下次导入后写入视频"))
+            let line = NSBox()
+            line.boxType = .separator
+            stack.addArrangedSubview(line)
+            line.widthAnchor.constraint(equalToConstant: width - 32).isActive = true
+            stack.addArrangedSubview(caption("生成设置 · 重新生成或下次导入后写入视频"))
+        } else {
+            stack.addArrangedSubview(heading("生成设置"))
+            stack.addArrangedSubview(caption("重新生成或下次导入后写入视频"))
+        }
 
         let fpsIndex: Int
         switch Tuning.outputFPS {
@@ -3327,7 +3366,9 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
         let loopText = pluginOn ? "PerfectLoop 无缝循环" : "无缝循环"
         let fadeText = Tuning.fadeSeconds > 0
             ? String(format: "溶解 %.1f s", Tuning.fadeSeconds) : "溶解关闭"
-        stack.addArrangedSubview(caption("默认 1.00× · 整段循环 · \(fpsText) · \(loopText) · \(fadeText)"))
+        // 极简里没有速度这一项，就别在说明里提 1.00×（存量可能被专业模式改过）
+        let speedText = AppMode.current.showsPlaybackSpeed ? "默认 1.00× · " : ""
+        stack.addArrangedSubview(caption("\(speedText)整段循环 · \(fpsText) · \(loopText) · \(fadeText)"))
         if !pluginOn {
             stack.addArrangedSubview(caption(Transcoder.perfectLoopRecommendation, tint: .controlAccentColor))
             // 一键安装：点一下 App 自己下载/解压/装依赖/部署，装完立即生效，无需离开 App 或重启。
@@ -3543,119 +3584,123 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
         blurRow.widthAnchor.constraint(equalToConstant: width - 32).isActive = true
         blurSlider.widthAnchor.constraint(equalToConstant: 130).isActive = true
 
-        // 自动暂停：壁纸是背景，前景该独占资源时让路（借鉴 Lively 的暂停策略）。
-        // 命中时只停住画面、不关壁纸，条件解除后原地续播。
-        // 默认收起：这块三个开关平时不用看，收起来弹层才不挤。
-        let pauseHeading = SettingsSectionHeader(title: "自动暂停")
-        pauseHeading.onToggle = { [weak self] in self?.toggleSettingsSection(.pause) }
-        stack.addArrangedSubview(pauseHeading)
-        pauseHeading.widthAnchor.constraint(equalToConstant: width - 32).isActive = true
-        pauseHeader = pauseHeading
+        // 自动暂停 / 自动轮换整块归专业模式（用户 2026-12-03 指定）。
+        // 极简里不建这组控件；存量设置照旧生效，只是不给人调。
+        if AppMode.current.showsAutomation {
+            // 自动暂停：壁纸是背景，前景该独占资源时让路（借鉴 Lively 的暂停策略）。
+            // 命中时只停住画面、不关壁纸，条件解除后原地续播。
+            // 默认收起：这块三个开关平时不用看，收起来弹层才不挤。
+            let pauseHeading = SettingsSectionHeader(title: "自动暂停")
+            pauseHeading.onToggle = { [weak self] in self?.toggleSettingsSection(.pause) }
+            stack.addArrangedSubview(pauseHeading)
+            pauseHeading.widthAnchor.constraint(equalToConstant: width - 32).isActive = true
+            pauseHeader = pauseHeading
 
-        // 一行「标签 + 开关」。同时登记到所属折叠组，收起时整行隐藏
-        func settingsRow(_ title: String, on: Bool, action: Selector,
-                         section: SettingsSection) -> NSSwitch {
-            let r = NSStackView()
-            r.orientation = .horizontal
-            r.alignment = .centerY
-            r.spacing = 8
-            let label = NSTextField(labelWithString: title)
-            label.font = .systemFont(ofSize: 12.5)
-            let sw = NSSwitch()
-            sw.state = on ? .on : .off
-            sw.target = self
-            sw.action = action
-            r.addArrangedSubview(label)
-            r.addArrangedSubview(sw)
-            stack.addArrangedSubview(r)
-            r.widthAnchor.constraint(equalToConstant: width - 32).isActive = true
-            appendRow(r, to: section)
-            r.isHidden = true      // 默认收起
-            return sw
+            // 一行「标签 + 开关」。同时登记到所属折叠组，收起时整行隐藏
+            func settingsRow(_ title: String, on: Bool, action: Selector,
+                             section: SettingsSection) -> NSSwitch {
+                let r = NSStackView()
+                r.orientation = .horizontal
+                r.alignment = .centerY
+                r.spacing = 8
+                let label = NSTextField(labelWithString: title)
+                label.font = .systemFont(ofSize: 12.5)
+                let sw = NSSwitch()
+                sw.state = on ? .on : .off
+                sw.target = self
+                sw.action = action
+                r.addArrangedSubview(label)
+                r.addArrangedSubview(sw)
+                stack.addArrangedSubview(r)
+                r.widthAnchor.constraint(equalToConstant: width - 32).isActive = true
+                appendRow(r, to: section)
+                r.isHidden = true      // 默认收起
+                return sw
+            }
+            pauseFullscreenSwitch = settingsRow("前台全屏时暂停", on: Tuning.pauseOnFullscreen,
+                                                action: #selector(pauseFullscreenChanged(_:)),
+                                                section: .pause)
+            pauseLockSwitch = settingsRow("锁屏 / 息屏时暂停", on: Tuning.pauseOnLock,
+                                          action: #selector(pauseLockChanged(_:)), section: .pause)
+            // 锁屏动态播放：只有包里真的带锁屏扩展时才显示这个开关，
+            // 否则用户打开它只会让锁屏退回系统壁纸（2026-11-26 用户踩过）
+            if DynamicLockScreen.extensionAvailable {
+                dynamicLockSwitch = settingsRow("锁屏动态播放（视频）", on: DynamicLockScreen.isEnabled,
+                                                action: #selector(dynamicLockChanged(_:)), section: .pause)
+            }
+            pauseLowBatterySwitch = settingsRow("低电量模式时暂停", on: Tuning.pauseOnLowBattery,
+                                               action: #selector(pauseLowBatteryChanged(_:)),
+                                               section: .pause)
+
+            // 自动轮换：什么时候自动换下一张。同样默认收起
+            let rotHeading = SettingsSectionHeader(title: "自动轮换")
+            rotHeading.onToggle = { [weak self] in self?.toggleSettingsSection(.rotate) }
+            stack.addArrangedSubview(rotHeading)
+            rotHeading.widthAnchor.constraint(equalToConstant: width - 32).isActive = true
+            rotateHeader = rotHeading
+
+            rotateSwitch = settingsRow("自动轮换壁纸", on: Rotation.enabled,
+                                       action: #selector(rotateEnabledChanged(_:)), section: .rotate)
+
+            // 换的规则：随机 / 顺序
+            let modeRow = NSStackView()
+            modeRow.orientation = .horizontal
+            modeRow.alignment = .centerY
+            modeRow.spacing = 8
+            let modeLabel = NSTextField(labelWithString: "切换方式")
+            modeLabel.font = .systemFont(ofSize: 12.5)
+            let modePop = NSPopUpButton(frame: .zero, pullsDown: false)
+            modePop.addItems(withTitles: ["随机", "顺序（下一张）"])
+            modePop.selectItem(at: Rotation.mode == .random ? 0 : 1)
+            modePop.target = self
+            modePop.action = #selector(rotateModeChanged(_:))
+            modePop.controlSize = .small
+            modePop.font = .systemFont(ofSize: 12)
+            modeRow.addArrangedSubview(modeLabel)
+            modeRow.addArrangedSubview(NSView())      // 中间留白，把下拉推到右边
+            modeRow.addArrangedSubview(modePop)
+            stack.addArrangedSubview(modeRow)
+            modeRow.widthAnchor.constraint(equalToConstant: width - 32).isActive = true
+            rotateModePop = modePop
+            appendRow(modeRow, to: .rotate)
+            modeRow.isHidden = true
+
+            // 触发条件（多选）
+            rotateLaunchSwitch = settingsRow("每次启动时切换", on: Rotation.onLaunch,
+                                             action: #selector(rotateLaunchChanged(_:)), section: .rotate)
+            rotateUnlockSwitch = settingsRow("锁屏解锁时切换", on: Rotation.onUnlock,
+                                             action: #selector(rotateUnlockChanged(_:)), section: .rotate)
+            rotateWakeSwitch = settingsRow("从睡眠唤醒时切换", on: Rotation.onWake,
+                                            action: #selector(rotateWakeChanged(_:)), section: .rotate)
+
+            // 定时切换
+            let ivRow = NSStackView()
+            ivRow.orientation = .horizontal
+            ivRow.alignment = .centerY
+            ivRow.spacing = 8
+            let ivLabel = NSTextField(labelWithString: "定时切换")
+            ivLabel.font = .systemFont(ofSize: 12.5)
+            let ivPop = NSPopUpButton(frame: .zero, pullsDown: false)
+            ivPop.addItems(withTitles: Rotation.intervalOptions.map { $0.title })
+            if let idx = Rotation.intervalOptions.firstIndex(where: { abs($0.seconds - Rotation.interval) < 1 }) {
+                ivPop.selectItem(at: idx)
+            }
+            ivPop.target = self
+            ivPop.action = #selector(rotateIntervalChanged(_:))
+            ivPop.controlSize = .small
+            ivPop.font = .systemFont(ofSize: 12)
+            ivRow.addArrangedSubview(ivLabel)
+            ivRow.addArrangedSubview(NSView())
+            ivRow.addArrangedSubview(ivPop)
+            stack.addArrangedSubview(ivRow)
+            ivRow.widthAnchor.constraint(equalToConstant: width - 32).isActive = true
+            rotateIntervalPop = ivPop
+            appendRow(ivRow, to: .rotate)
+            ivRow.isHidden = true
+
+            updateRotationControlsEnabled()
+            refreshSectionHeaders()
         }
-        pauseFullscreenSwitch = settingsRow("前台全屏时暂停", on: Tuning.pauseOnFullscreen,
-                                            action: #selector(pauseFullscreenChanged(_:)),
-                                            section: .pause)
-        pauseLockSwitch = settingsRow("锁屏 / 息屏时暂停", on: Tuning.pauseOnLock,
-                                      action: #selector(pauseLockChanged(_:)), section: .pause)
-        // 锁屏动态播放：只有包里真的带锁屏扩展时才显示这个开关，
-        // 否则用户打开它只会让锁屏退回系统壁纸（2026-11-26 用户踩过）
-        if DynamicLockScreen.extensionAvailable {
-            dynamicLockSwitch = settingsRow("锁屏动态播放（视频）", on: DynamicLockScreen.isEnabled,
-                                            action: #selector(dynamicLockChanged(_:)), section: .pause)
-        }
-        pauseLowBatterySwitch = settingsRow("低电量模式时暂停", on: Tuning.pauseOnLowBattery,
-                                           action: #selector(pauseLowBatteryChanged(_:)),
-                                           section: .pause)
-
-        // 自动轮换：什么时候自动换下一张。同样默认收起
-        let rotHeading = SettingsSectionHeader(title: "自动轮换")
-        rotHeading.onToggle = { [weak self] in self?.toggleSettingsSection(.rotate) }
-        stack.addArrangedSubview(rotHeading)
-        rotHeading.widthAnchor.constraint(equalToConstant: width - 32).isActive = true
-        rotateHeader = rotHeading
-
-        rotateSwitch = settingsRow("自动轮换壁纸", on: Rotation.enabled,
-                                   action: #selector(rotateEnabledChanged(_:)), section: .rotate)
-
-        // 换的规则：随机 / 顺序
-        let modeRow = NSStackView()
-        modeRow.orientation = .horizontal
-        modeRow.alignment = .centerY
-        modeRow.spacing = 8
-        let modeLabel = NSTextField(labelWithString: "切换方式")
-        modeLabel.font = .systemFont(ofSize: 12.5)
-        let modePop = NSPopUpButton(frame: .zero, pullsDown: false)
-        modePop.addItems(withTitles: ["随机", "顺序（下一张）"])
-        modePop.selectItem(at: Rotation.mode == .random ? 0 : 1)
-        modePop.target = self
-        modePop.action = #selector(rotateModeChanged(_:))
-        modePop.controlSize = .small
-        modePop.font = .systemFont(ofSize: 12)
-        modeRow.addArrangedSubview(modeLabel)
-        modeRow.addArrangedSubview(NSView())      // 中间留白，把下拉推到右边
-        modeRow.addArrangedSubview(modePop)
-        stack.addArrangedSubview(modeRow)
-        modeRow.widthAnchor.constraint(equalToConstant: width - 32).isActive = true
-        rotateModePop = modePop
-        appendRow(modeRow, to: .rotate)
-        modeRow.isHidden = true
-
-        // 触发条件（多选）
-        rotateLaunchSwitch = settingsRow("每次启动时切换", on: Rotation.onLaunch,
-                                         action: #selector(rotateLaunchChanged(_:)), section: .rotate)
-        rotateUnlockSwitch = settingsRow("锁屏解锁时切换", on: Rotation.onUnlock,
-                                         action: #selector(rotateUnlockChanged(_:)), section: .rotate)
-        rotateWakeSwitch = settingsRow("从睡眠唤醒时切换", on: Rotation.onWake,
-                                        action: #selector(rotateWakeChanged(_:)), section: .rotate)
-
-        // 定时切换
-        let ivRow = NSStackView()
-        ivRow.orientation = .horizontal
-        ivRow.alignment = .centerY
-        ivRow.spacing = 8
-        let ivLabel = NSTextField(labelWithString: "定时切换")
-        ivLabel.font = .systemFont(ofSize: 12.5)
-        let ivPop = NSPopUpButton(frame: .zero, pullsDown: false)
-        ivPop.addItems(withTitles: Rotation.intervalOptions.map { $0.title })
-        if let idx = Rotation.intervalOptions.firstIndex(where: { abs($0.seconds - Rotation.interval) < 1 }) {
-            ivPop.selectItem(at: idx)
-        }
-        ivPop.target = self
-        ivPop.action = #selector(rotateIntervalChanged(_:))
-        ivPop.controlSize = .small
-        ivPop.font = .systemFont(ofSize: 12)
-        ivRow.addArrangedSubview(ivLabel)
-        ivRow.addArrangedSubview(NSView())
-        ivRow.addArrangedSubview(ivPop)
-        stack.addArrangedSubview(ivRow)
-        ivRow.widthAnchor.constraint(equalToConstant: width - 32).isActive = true
-        rotateIntervalPop = ivPop
-        appendRow(ivRow, to: .rotate)
-        ivRow.isHidden = true
-
-        updateRotationControlsEnabled()
-        refreshSectionHeaders()
 
         let line = NSBox()
         line.boxType = .separator
@@ -4388,7 +4433,8 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
 // MARK: - 界面模式（极简 / 专业）
 
 /// 极简是默认：保持 Dòng 一贯的干净、不打扰（不占程序坞）。
-/// 专业模式会显示程序坞图标，以后新增的"细节功能"也默认归到专业，极简只留核心体验。
+/// 专业模式会显示程序坞图标，并把「细节功能」（打开文件夹 / 锁屏跟随 / 播放速度 /
+/// 自动暂停 / 自动轮换）放出来；极简只留核心体验。
 enum AppMode: String, CaseIterable {
     case minimal
     case pro
@@ -4403,10 +4449,24 @@ enum AppMode: String, CaseIterable {
     /// 一句话说明，设置里跟着切换
     var summary: String {
         switch self {
-        case .minimal: return "更清爽：不占程序坞，只留菜单栏图标"
+        case .minimal: return "更清爽：不占程序坞，细节功能收起"
         case .pro: return "显示程序坞图标，可右键快速换壁纸"
         }
     }
+
+    // MARK: 极简藏起来的「细节功能」（用户 2026-12-03 指定）
+
+    /// 底栏「打开文件夹」：找文件属于进阶操作，极简只留「添加文件」
+    var showsFolderButton: Bool { self == .pro }
+
+    /// 底栏「锁屏跟随」：锁屏是不是跟着播，按存量的设置走，极简不给入口
+    var showsLockSync: Bool { self == .pro }
+
+    /// 画面微调里的「播放速度」：默认 1.00× 就是对的，极简不让人调
+    var showsPlaybackSpeed: Bool { self == .pro }
+
+    /// 设置里的「自动暂停」「自动轮换」：整块归专业模式
+    var showsAutomation: Bool { self == .pro }
 
     /// 只有专业模式才占程序坞
     var showsDockIcon: Bool { self == .pro }

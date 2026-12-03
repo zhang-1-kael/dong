@@ -1025,6 +1025,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        // 调试用：VW_TUNE_SHOT=/tmp/tune.png 把「画面微调」弹层渲染成图片后退出
+        if let path = ProcessInfo.processInfo.environment["VW_TUNE_SHOT"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                if self.libraryWC == nil { self.showLibrary() }
+                self.libraryWC?.debugSnapshotTuning(to: path)
+                exit(0)
+            }
+        }
+
         // 调试用：VW_IMPORT_TEST=/path/a.mp4 拿一个本地视频走一遍后台导入（不联网、不弹窗），
         // 核对"只入库、不换壁纸"这条逻辑
         if let p = ProcessInfo.processInfo.environment["VW_IMPORT_TEST"] {
