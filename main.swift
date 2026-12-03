@@ -451,6 +451,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var durationCache: [URL: Double] = [:]
 
     private var libraryWC: LibraryWindowController?
+    /// 壁纸库「打开时浮动、用户切走即降级」的监听句柄
+    private var libraryLevelObservers: [NSObjectProtocol] = []
+    /// 监听别的 App 被激活（NSWorkspace 的 center 和 default 不是同一个，要分开管）
+    private var libraryWorkspaceObservers: [NSObjectProtocol] = []
+
+    /// 调试开关：只看环境变量。
+    /// 不要用「某个路径存在」来判断 —— 之前拿 /tmp/vw_level_test 当开关，
+    /// 结果它恰好是个目录（旧测试的 support 目录），App 每次启动都进测试模式自动退出。
+    private var libTestMode: Bool {
+        ProcessInfo.processInfo.environment["VW_LIB_LEVEL_TEST"] != nil
+    }
+
+    /// 调试用：把层级变化写到 /tmp/vw_level.log（open 启动时 stdout 看不到）
+    private func levelLog(_ s: String) {
+        guard libTestMode else { return }
+        let line = "[level] \(s)\n"
+        let url = URL(fileURLWithPath: "/tmp/vw_level.log")
+        if let h = try? FileHandle(forWritingTo: url) {
+            h.seekToEndOfFile()
+            h.write(Data(line.utf8))
+            try? h.close()
+        } else {
+            try? line.write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
     /// 这条导入是从哪儿来的：只用来算埋点（来源站名 + 耗时），不进任何日志文本
     enum ImportOrigin {
         case local(started: Date)
@@ -799,6 +824,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                     self.libraryWC?.debugSnapshotWindow(to: path)
                     exit(0)
+                }
+            }
+        }
+
+        // 调试用：VW_LIB_LEVEL_TEST=1 打开壁纸库，打印窗口层级变化后退出
+        // 期望 immediate=3(.floating) → after=0(.normal)，证明「打开瞬间在最前、随后回到普通层级」
+        if libTestMode {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                guard let self else { return }
+                if self.libraryWC == nil { self.showLibrary() }
+                let immediate = self.libraryWC?.window?.level.rawValue ?? -999
+                self.levelLog("immediate=\(immediate)")
+                // 停留 3 秒不切走：应该一直保持浮动（不能被定时器降级）
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                    let stayed = self?.libraryWC?.window?.level.rawValue ?? -999
+                    self?.levelLog("afterStay3s=\(stayed)")
+                    // 模拟用户切到别的 App
+                    NSApp.deactivate()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                        let afterDeactivate = self?.libraryWC?.window?.level.rawValue ?? -999
+                        self?.levelLog("afterDeactivate=\(afterDeactivate)")
+                        exit(0)
+                    }
                 }
             }
         }
@@ -1977,13 +2025,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         FrameHealth.shared.measure("libReload") { libraryWC?.reload() }
         NSApp.activate(ignoringOtherApps: true)
         libraryWC?.showWindow(nil)
-        // Dòng 是 accessory 菜单栏应用：用户常年在别的前台 App 里干活，
-        // 单靠 activate + makeKeyAndOrderFront，一切回别的窗口就被盖住，看起来像"没打开"。
-        // 把壁纸库抬到浮动层 + 出现在所有桌面，主动打开期间就一直钉在用户眼前。
+        // Dòng 是 accessory 菜单栏应用：单靠 activate + makeKeyAndOrderFront，
+        // 打开瞬间容易被别的 App 盖住，看起来像"没打开"。
+        // 所以打开那一下先抬到浮动层确保能看见；但只维持很短时间就降回普通层级——
+        // 之前一直是 .floating，导致壁纸库永远压在所有窗口/弹窗上面（用户反馈体验差）。
         if let w = libraryWC?.window {
+            // 打开时抬到浮动层，确保用户能看见（Dòng 是菜单栏应用，普通层级容易被盖住）。
+            // 只在「用户真的切走」时降回普通层级，绝不按时间自动降级 ——
+            // 用户可能正在里面挑壁纸，停多久都该一直浮在前面，不能被定时器打断。
             w.level = .floating
-            w.collectionBehavior.insert(.canJoinAllSpaces)
             w.makeKeyAndOrderFront(nil)
+            libraryLevelObservers.forEach { NotificationCenter.default.removeObserver($0) }
+            libraryWorkspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+            // 主判据：别的 App 被激活 = 用户切走了。
+            // 这个信号不依赖 Dòng 自己是不是 active（菜单栏 app 常常不抢焦点），最可靠。
+            libraryWorkspaceObservers = [
+                NSWorkspace.shared.notificationCenter.addObserver(
+                    forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+                ) { [weak w, weak self] note in
+                    guard let w, w.level == .floating else { return }
+                    let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                    guard app?.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
+                    self?.levelLog("别的 App 被激活 → 降级")
+                    w.level = .normal
+                },
+            ]
+            // 补充：Dòng 自己失活时也降级（有些路径不会激活别的 App）
+            libraryLevelObservers = [
+                NotificationCenter.default.addObserver(
+                    forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
+                ) { [weak w, weak self] _ in
+                    self?.levelLog("App 失活 → 降级")
+                    guard let w, w.level == .floating else { return }
+                    w.level = .normal
+                },
+            ]
         } else {
             libraryWC?.window?.makeKeyAndOrderFront(nil)
         }
