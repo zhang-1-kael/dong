@@ -3183,6 +3183,8 @@ let app = NSApplication.shared
 setvbuf(stdout, nil, _IOLBF, 0)
 let delegate = AppDelegate()
 app.delegate = delegate
-app.setActivationPolicy(.accessory)
+// 常驻程序坞：用户要求打开后能在 Dock 里看到并点回来，而不是只有菜单栏小图标。
+// .regular 会同时保留菜单栏图标（NSStatusItem 照常可用）+ Dock 图标 + Cmd+Tab。
+app.setActivationPolicy(.regular)
 installEditMenu()
 app.run()
