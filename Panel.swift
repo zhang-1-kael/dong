@@ -717,7 +717,8 @@ final class PanelLinkField: NSView, NSTextFieldDelegate {
         field.stringValue = ""
         busy = true
         busyProgress = max(0, min(1, progress))
-        setPlaceholder(text, color: Ink.secondary.withAlphaComponent(0.72))
+        // 忙碌时提示可以点它取消：不然用户不知道有这条出路
+        setPlaceholder(text + "　点这里取消", color: Ink.secondary.withAlphaComponent(0.72))
         needsDisplay = true
     }
 
@@ -795,8 +796,15 @@ final class PanelLinkField: NSView, NSTextFieldDelegate {
 
     override func mouseEntered(with event: NSEvent) { hovered = true }
     override func mouseExited(with event: NSEvent) { hovered = false }
+    /// 正在导入时点这个框 = 取消。极简风格里不塞按钮，点一下就有反馈，
+    /// 占位文字会明说「点这里取消」。
+    var onCancelTap: (() -> Void)?
+
     override func mouseDown(with event: NSEvent) {
-        guard !busy else { return }
+        if busy {
+            onCancelTap?()
+            return
+        }
         focus()
     }
 
@@ -1107,6 +1115,10 @@ final class PanelBody: NSView {
     func noticeLink(_ msg: String) { linkField.notice(msg) }
 
     /// 后台生成壁纸的进度：全写在这块面板的链接框里，不另开窗口
+    var onImportCancel: (() -> Void)? {
+        didSet { linkField.onCancelTap = onImportCancel }
+    }
+
     func showImportProgress(_ text: String, progress: Double = 0) {
         linkField.showBusy(text, progress: progress)
     }
@@ -1701,6 +1713,11 @@ final class MenuPanelController: NSWindowController {
 
     /// 链接交出去之后把输入框清空，下次打开是干净的
     func clearLink() { body.clearLink() }
+
+    /// 导入中可以点「取消」：面板里那行进度旁边给个入口
+    func setImportCancelHandler(_ handler: (() -> Void)?) {
+        body.onImportCancel = handler
+    }
 
     /// 后台导入的进度 / 结论，都落在面板自己的链接框里
     func showImportProgress(_ text: String, progress: Double = 0) {

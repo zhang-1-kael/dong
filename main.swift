@@ -501,6 +501,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     private var importQueue: [(url: URL, background: Bool, origin: ImportOrigin)] = []
     private var isImporting = false
+    /// 当前正在跑的下载器 / 转码器：用户点「取消」要靠它俩把进程杀掉
+    private var activeDownloader: Downloader?
+    private var activeTranscoder: Transcoder?
+    /// 用户点过取消：后续回调一律静默收摊，不再往桌面顶新壁纸
+    private var importCancelled = false
     private var isDownloading = false
     private var menuPanel: MenuPanelController?
     private var playTimer: Timer?
@@ -2618,6 +2623,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let dl = Downloader(tool: tool)
+        activeDownloader = dl
+        importCancelled = false
+        // 取消按钮：下载期间可以随时点
+        libraryWC?.setBusyCancelHandler { [weak self] in self?.cancelCurrentImport() }
+        menuPanel?.setImportCancelHandler { [weak self] in self?.cancelCurrentImport() }
         dl.onStage = { [weak self] s in
             guard let self else { return }
             if background {
@@ -2654,6 +2664,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             do {
                 let file = try dl.fetch(link, into: tmp, ffmpeg: ffmpeg)
                 DispatchQueue.main.async {
+                    // 用户已取消：这份下载白下了，直接删掉，不进队列也不上桌面
+                    if self.importCancelled {
+                        try? FileManager.default.removeItem(at: tmp)
+                        self.activeDownloader = nil
+                        return
+                    }
+                    self.activeDownloader = nil
                     self.isDownloading = false
                     if !background { self.libraryWC?.setBusy(false, progress: 0, text: "") }
                     // 剩下的交给同一条优化流水线，同样不许弹窗
@@ -2662,6 +2679,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             } catch {
                 try? FileManager.default.removeItem(at: tmp)
+                // 用户主动取消：不是失败，不弹提示、不上报失败埋点、桌面已由 cancelCurrentImport 还原
+                if error is Downloader.Cancelled || self.importCancelled {
+                    DispatchQueue.main.async {
+                        self.activeDownloader = nil
+                        self.isDownloading = false
+                        self.updateStatusItem()
+                        self.pumpImport()
+                    }
+                    return
+                }
                 if ProcessInfo.processInfo.environment["VW_PREVIEW_TEST"] != nil {
                     print("[preview-dbg] 下载失败：\(error.localizedDescription)")
                 }
@@ -2910,6 +2937,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: 取消导入 / 下载
+
+    /// 用户点「取消」：停掉下载和转码、清空队列、桌面退回原来那张壁纸。
+    /// 这是用户明确提的需求——原来链接添加 / 本地导入一旦开始就只能干等，
+    /// 而且链接导入会先把预览顶到桌面上，取消了却换不回去。
+    func cancelCurrentImport() {
+        guard isImporting || isDownloading || !importQueue.isEmpty else { return }
+        importCancelled = true
+        importQueue.removeAll()
+        // 杀进程：yt-dlp 与 ffmpeg 都会因此抛出 Cancelled，各自静默收摊
+        activeDownloader?.cancel()
+        activeTranscoder?.cancel()
+        activeDownloader = nil
+        activeTranscoder = nil
+        isDownloading = false
+        isImporting = false
+        // 秒播放的预览如果占着桌面，立刻还回预览前那张（用户取消就该看见原来的壁纸）
+        if previewOwnsDesktop || previewPending || previewSource != nil {
+            cancelPendingPreview()
+            endPreview(finalVideo: nil, restoreIndex: true)
+        }
+        MenuBarSway.shared.setProgress(nil)
+        if libraryWC?.window?.isVisible == true {
+            libraryWC?.setBusy(false, progress: 0, text: "已取消")
+        } else {
+            menuPanel?.showImportDone("已取消导入", isError: false)
+        }
+        updateStatusItem()
+        pumpImport()   // 队列已空，这里只是让状态收尾
+    }
+
     private func pumpImport() {
         guard !isImporting, !importQueue.isEmpty else { return }
         guard let ffmpeg = Transcoder.ffmpegURL else {
@@ -2927,6 +2985,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let quiet = item.background
         let origin = item.origin
         let tc = Transcoder(ffmpeg: ffmpeg)
+        activeTranscoder = tc
+        importCancelled = false
+        libraryWC?.setBusyCancelHandler { [weak self] in self?.cancelCurrentImport() }
+        menuPanel?.setImportCancelHandler { [weak self] in self?.cancelCurrentImport() }
         let label = src.lastPathComponent
         // 进度只说给"正在看的那一扇"：面板开着就说面板，否则说库窗口那条胶囊。
         // Transcoder 的回调可能在后台线程，面板是 AppKit 视图，必须回主线程再动。
@@ -2962,6 +3024,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                              autoTrimIntroOutro: fromLink)
                 }
                 DispatchQueue.main.async {
+                    self.activeTranscoder = nil
+                    // 用户已取消：产物直接扔掉，不入库、不上桌面
+                    if self.importCancelled {
+                        try? FileManager.default.removeItem(at: out)
+                        if src.path.contains("/vw-dl-") {
+                            try? FileManager.default.removeItem(at: src.deletingLastPathComponent())
+                        }
+                        self.isImporting = false
+                        self.pumpImport()
+                        return
+                    }
                     self.isImporting = false
                     // 导入收尾：果冻填满 → 回到平时的橙色，表示「加好了」
                     MenuBarSway.shared.setProgress(nil)
@@ -3047,7 +3120,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if ProcessInfo.processInfo.environment["VW_PREVIEW_TEST"] != nil {
                     print("[preview-dbg] 转码失败：\(error.localizedDescription) | \(String(describing: error))")
                 }
+                // 用户主动取消：静默收摊，不报错、不埋点失败
+                if error is Transcoder.Cancelled || self.importCancelled {
+                    DispatchQueue.main.async {
+                        self.activeTranscoder = nil
+                        self.isImporting = false
+                        self.updateStatusItem()
+                        self.pumpImport()
+                    }
+                    return
+                }
                 DispatchQueue.main.async {
+                    self.activeTranscoder = nil
                     self.isImporting = false
                     self.trackImport(origin, ok: false, error: error)
                     // 处理失败：果冻收掉进度，别卡在半截

@@ -2174,7 +2174,10 @@ final class DockTip: NSView {
 final class StatusPill: NSView {
     private let label = NSTextField(labelWithString: "")
     private let bar = NSProgressIndicator()
+    private let cancelButton = NSButton()
     private var heightC: NSLayoutConstraint!
+    /// 点「取消」时回调外层（导入 / 下载中显示，其它时候隐藏）
+    var onCancel: (() -> Void)?
 
     init() {
         super.init(frame: .zero)
@@ -2202,6 +2205,18 @@ final class StatusPill: NSView {
         bar.translatesAutoresizingMaskIntoConstraints = false
         addSubview(bar)
 
+        // 取消按钮：只在「正在导入 / 下载」时露出来，让用户能中断长时间操作
+        cancelButton.title = "取消"
+        cancelButton.bezelStyle = .inline
+        cancelButton.isBordered = false
+        cancelButton.font = .systemFont(ofSize: 11, weight: .medium)
+        cancelButton.contentTintColor = .white
+        cancelButton.isHidden = true
+        cancelButton.target = self
+        cancelButton.action = #selector(cancelTapped)
+        cancelButton.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(cancelButton)
+
         NSLayoutConstraint.activate([
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
             label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
@@ -2211,6 +2226,10 @@ final class StatusPill: NSView {
             bar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
             bar.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 5),
             bar.heightAnchor.constraint(equalToConstant: 3),
+
+            cancelButton.centerXAnchor.constraint(equalTo: centerXAnchor),
+            cancelButton.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 3),
+            cancelButton.heightAnchor.constraint(equalToConstant: 14),
         ])
 
         heightC = heightAnchor.constraint(equalToConstant: 32)
@@ -2219,11 +2238,17 @@ final class StatusPill: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
+    @objc private func cancelTapped() {
+        onCancel?()
+    }
+
     func show(text: String, progress: Double, busy: Bool) {
         label.stringValue = text
         bar.isHidden = !busy
         bar.doubleValue = progress
-        heightC.constant = busy ? 46 : 32
+        // 忙碌时露出取消按钮并留出它那一行的高度
+        cancelButton.isHidden = !busy
+        heightC.constant = busy ? 66 : 32
         if alphaValue < 1 {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.18
@@ -2233,6 +2258,7 @@ final class StatusPill: NSView {
     }
 
     func hide() {
+        cancelButton.isHidden = true
         guard alphaValue > 0 else { return }
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.25
@@ -4378,6 +4404,11 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
         emptyView.isHidden = !videos.isEmpty
         scroll.isHidden = videos.isEmpty
         syncSettings()
+    }
+
+    /// 给进度胶囊挂「取消」回调（导入 / 下载期间显示按钮）
+    func setBusyCancelHandler(_ handler: (() -> Void)?) {
+        pill?.onCancel = handler
     }
 
     func setBusy(_ busy: Bool, progress: Double = 0, text: String = "") {

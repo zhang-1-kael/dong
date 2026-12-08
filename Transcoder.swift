@@ -27,6 +27,46 @@ final class Transcoder {
 
     init(ffmpeg: URL) { self.ffmpeg = ffmpeg }
 
+    // MARK: 取消
+
+    /// 转码途中用户点了取消：杀掉当前 ffmpeg 进程，后续步骤一路抛 `Cancelled` 收摊。
+    /// 转码可能几十秒到几分钟，原来完全没法中断，这是用户明确反馈的问题。
+    private let cancelLock = NSLock()
+    private var runningProcesses: [Process] = []
+    private var cancelled = false
+
+    func cancel() {
+        cancelLock.lock()
+        cancelled = true
+        let ps = runningProcesses
+        cancelLock.unlock()
+        for p in ps where p.isRunning { p.terminate() }
+    }
+
+    var isCancelled: Bool {
+        cancelLock.lock(); defer { cancelLock.unlock() }
+        return cancelled
+    }
+
+    /// 用户主动取消（不按失败处理）
+    struct Cancelled: LocalizedError {
+        var errorDescription: String? { "已取消" }
+    }
+
+    /// 每个 Process 都过这一道：登记进表以便 cancel() 能杀掉，跑完再摘掉。
+    private func track(_ p: Process) throws {
+        cancelLock.lock()
+        if cancelled { cancelLock.unlock(); throw Cancelled() }
+        runningProcesses.append(p)
+        cancelLock.unlock()
+    }
+
+    private func untrack(_ p: Process) {
+        cancelLock.lock()
+        runningProcesses.removeAll { $0 === p }
+        cancelLock.unlock()
+    }
+
     // MARK: ffmpeg 位置
 
     static var ffmpegURL: URL? {
@@ -709,10 +749,17 @@ final class Transcoder {
             }
         }
 
+        try track(p)
         try p.run()
         p.waitUntilExit()
+        untrack(p)
         out.fileHandleForReading.readabilityHandler = nil
         errPipe.fileHandleForReading.readabilityHandler = nil
+        // 被用户取消：删掉半成品，抛专用错误，不当作 ffmpeg 失败
+        if isCancelled {
+            try? fm.removeItem(at: output)
+            throw Cancelled()
+        }
 
         if p.terminationStatus != 0 {
             try? fm.removeItem(at: output)
@@ -802,10 +849,17 @@ final class Transcoder {
             }
         }
 
+        try track(p)
         try p.run()
         p.waitUntilExit()
+        untrack(p)
         out.fileHandleForReading.readabilityHandler = nil
         errPipe.fileHandleForReading.readabilityHandler = nil
+        // 被用户取消：删掉半成品，抛专用错误，不当作 ffmpeg 失败
+        if isCancelled {
+            try? FileManager.default.removeItem(at: output)
+            throw Cancelled()
+        }
 
         if p.terminationStatus != 0 {
             try? FileManager.default.removeItem(at: output)

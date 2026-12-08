@@ -16,7 +16,32 @@ final class Downloader {
     /// 外面拿到就能先在桌面上播起来，下载在后台继续跑。
     var onResolved: ((PreviewSource) -> Void)?
 
+    /// 用户中途取消：杀掉 yt-dlp 进程，`fetch` 随即抛 `Cancelled` 收摊。
+    /// 用锁保护，因为 cancel() 可能从主线程调，run 在后台线程。
+    private let cancelLock = NSLock()
+    private var currentProcess: Process?
+    private var cancelled = false
+
     init(tool: URL) { self.tool = tool }
+
+    /// 取消这次下载。可重复调用。
+    func cancel() {
+        cancelLock.lock()
+        cancelled = true
+        let p = currentProcess
+        cancelLock.unlock()
+        if let p, p.isRunning { p.terminate() }
+    }
+
+    var isCancelled: Bool {
+        cancelLock.lock(); defer { cancelLock.unlock() }
+        return cancelled
+    }
+
+    /// 用户主动取消（跟「失败」区分开：不报错、不提示、不上报失败埋点）
+    struct Cancelled: LocalizedError {
+        var errorDescription: String? { "已取消" }
+    }
 
     /// 内置优先，其次看系统里有没有装的（开发时方便）
     static var ytdlpURL: URL? {
@@ -272,12 +297,23 @@ final class Downloader {
             lock.lock(); errors += s; lock.unlock()
         }
 
+        // 运行前先登记进程：万一 cancel() 在 run 之前就来了，这里能看到已取消
+        cancelLock.lock()
+        if cancelled { cancelLock.unlock(); throw Cancelled() }
         try p.run()
+        currentProcess = p
+        cancelLock.unlock()
         // 秒播放：一边下载一边盯着这两个文件，yt-dlp 一填好就把可播的远端源交出去
         watchPreviewMeta(urlFile: metaURLFile, headerFile: metaHeaderFile, metaDir: metaDir)
         p.waitUntilExit()
         outPipe.fileHandleForReading.readabilityHandler = nil
         errPipe.fileHandleForReading.readabilityHandler = nil
+        cancelLock.lock()
+        currentProcess = nil
+        let wasCancelled = cancelled
+        cancelLock.unlock()
+        // 被用户叫停：不当作失败，直接收摊（terminationStatus 会是 15，别当报错处理）
+        if wasCancelled { throw Cancelled() }
         guard p.terminationStatus == 0 else {
             lock.lock(); let tail = errors; lock.unlock()
             let brief = tail
