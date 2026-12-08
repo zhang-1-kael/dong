@@ -471,6 +471,11 @@ async function handle(req, res) {
       // 排障用：看邮箱验证是不是真开着（off = 只做域名真实性校验）
       mail: mail.providerName(),
       mailCodeRequired: codeRequired(),
+      // 客户端据此决定「大文件能不能切片送」。
+      // 老服务端没有这个字段 → 客户端退回「只传 16MB 以下」的老行为，
+      // 免得新客户端把分片打到不认识的旧服务端上，一圈 200 之后只剩最后一片。
+      chunked: true,
+      chunkSizeHintMB: 8,
       snapshot: snapshot.status().enabled ? "on" : "off",
       // 排障用：远程就能看出快照到底推没推、恢复有没有跑
       snapDetail: snapshot.status(),
@@ -985,23 +990,48 @@ async function handle(req, res) {
   if (assetMatch) {
     const id = safeId(decodeURIComponent(assetMatch[1]));
     if (method === "PUT") {
-      const declared = req.headers["x-content-length"] || req.headers["content-length"];
+      // 分片协议：客户端按 x-chunk-index / x-chunk-total 逐片送（0 起），
+      // 整份大小用 x-total-bytes 声明（单片的 content-length 只是这一片）。
+      // 不分片时这几个头都没有，走原来的整份 PUT，行为和以前完全一致。
+      const partTotal = Math.max(1, Number(req.headers["x-chunk-total"] || 1));
+      const partIndex = Math.max(0, Number(req.headers["x-chunk-index"] || 0));
+      const declared = req.headers["x-total-bytes"]
+        || req.headers["x-content-length"]
+        || req.headers["content-length"];
       const size = Number(declared || 0);
       if (size > MAX_ASSET) return fail(res, 413, "这张壁纸太大了");
 
-      // 覆盖上传时，先算「净增量」再判配额
-      const used = await usedBytes(user.id);
-      const existing = await storage.locate(user.id, id).catch(() => null);
-      const replaceBytes = existing && existing.size ? existing.size : 0;
-      if (used - replaceBytes + size > user.quotaBytes) return fail(res, 507, "空间不够了");
+      // 配额只在第一片核一次：后续分片都是同一个文件，重复核会把「净增量」算歪
+      if (partIndex === 0) {
+        // 覆盖上传时，先算「净增量」再判配额
+        const used = await usedBytes(user.id);
+        const existing = await storage.locate(user.id, id).catch(() => null);
+        const replaceBytes = existing && existing.size ? existing.size : 0;
+        if (used - replaceBytes + size > user.quotaBytes) return fail(res, 507, "空间不够了");
+      }
 
       try {
+        if (partTotal > 1) {
+          const r = await storage.putPart(user.id, id, req, partIndex, partTotal);
+          snapshot.markDirty();
+          if (!r.done) {
+            // 还没拼完：202 表示「这片收到了」，客户端继续送下一片
+            return send(res, 202, { received: partIndex + 1, total: partTotal, bytes: r.bytes });
+          }
+          return send(res, 200, { id, bytes: r.bytes, sha256: r.sha256 });
+        }
         const r = await storage.put(user.id, id, req);
         snapshot.markDirty();
         return send(res, 200, { id, bytes: r.bytes, sha256: r.sha256 });
       } catch (e) {
         const msg = String(e.message || e);
         if (msg.includes("too large")) return fail(res, 413, "这张壁纸太大了");
+        // 分片拼完了、推云端时被网关挡回来：这跟「客户端传太大」是两回事，
+        // 报错里要能一眼分清，否则部署后排查会往客户端上找原因。
+        if (msg.includes("gateway upload 413")) {
+          console.error("[dong-sync] 云端网关拒绝这次上传（单请求体超出网关上限）", msg);
+          return fail(res, 413, "云端存储拒绝了这个文件：网关单次请求体上限，需要官网侧放开");
+        }
         console.error("[dong-sync] put failed", msg);
         return fail(res, 502, "存储写入失败，请重试");
       }

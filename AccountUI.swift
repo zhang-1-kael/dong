@@ -24,8 +24,6 @@ final class AvatarPill: NSView {
     /// 同步时绕着头像转的一圈进度环：不打开面板也能看出在动
     private let ringTrack = CAShapeLayer()
     private let ring = CAShapeLayer()
-    /// 有更新时压在头像右上角的小圆点：不开面板也看得见
-    private let updateDot = CALayer()
     private var hovered = false { didSet { restyle() } }
     private var tracking: NSTrackingArea?
     private var inkColor: NSColor = .white
@@ -79,13 +77,6 @@ final class AvatarPill: NSView {
         ring.isHidden = true
         layer?.addSublayer(ring)
 
-        updateDot.backgroundColor = NSColor.systemOrange.cgColor
-        updateDot.borderColor = NSColor.white.withAlphaComponent(0.9).cgColor
-        updateDot.borderWidth = 1
-        updateDot.cornerRadius = 5
-        updateDot.isHidden = true
-        layer?.addSublayer(updateDot)
-
         NSLayoutConstraint.activate([
             widthAnchor.constraint(equalToConstant: Self.side),
             heightAnchor.constraint(equalToConstant: Self.side),
@@ -106,8 +97,6 @@ final class AvatarPill: NSView {
         // 登录 / 退出 / 同步状态变化都跟着换头像
         NotificationCenter.default.addObserver(self, selector: #selector(syncChanged),
                                                name: SyncCenter.changed, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(updateChanged),
-                                               name: .dongUpdateChanged, object: nil)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -115,13 +104,6 @@ final class AvatarPill: NSView {
     @objc private func syncChanged() {
         DispatchQueue.main.async { self.refresh() }
     }
-
-    @objc private func updateChanged() {
-        DispatchQueue.main.async { self.restyle() }
-    }
-
-    /// 底栏提示语用：有更新时明确告诉用户「这里能点更新」
-    var hasUpdateNotice: Bool { Updater.shared.noticeRelease != nil }
 
     override var intrinsicContentSize: NSSize { NSSize(width: Self.side, height: Self.side) }
 
@@ -147,10 +129,6 @@ final class AvatarPill: NSView {
         ring.setAffineTransform(rot)
         ringTrack.path = path
         ringTrack.setAffineTransform(rot)
-        let dotSide: CGFloat = 10
-        updateDot.frame = CGRect(x: bounds.width - dotSide - 2,
-                                 y: bounds.height - dotSide - 2,
-                                 width: dotSide, height: dotSide)
         CATransaction.commit()
     }
 
@@ -191,7 +169,6 @@ final class AvatarPill: NSView {
     }
 
     private func restyle() {
-        updateDot.isHidden = !hasUpdateNotice
         // 进度环：只在同步中显示
         if let p = SyncCenter.shared.progress, SyncCenter.shared.status.isBusy {
             ring.isHidden = false

@@ -448,8 +448,6 @@ final class AccountPageController: NSViewController {
     private var syncBar: UsageBar?
     private var syncFoot: NSTextField?
     private var syncButton: AccountButton?
-    /// 主页顶部那张「新版本」消息卡（没有待展示的更新时不存在）
-    private var updateCard: UpdateNoticeCard?
 
     // 就地改名
     private var nameField: NSTextField?
@@ -494,21 +492,6 @@ final class AccountPageController: NSViewController {
         view = v
         NotificationCenter.default.addObserver(self, selector: #selector(syncChanged),
                                                name: SyncCenter.changed, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(updateNoticeChanged),
-                                               name: .dongUpdateChanged, object: nil)
-    }
-
-    /// 更新状态变了：卡片还在就只刷文字/进度，别整页重绘（下载时每 0.4 秒都会来一次）
-    @objc private func updateNoticeChanged() {
-        DispatchQueue.main.async {
-            guard self.page == .profile, !self.renaming else { return }
-            let needsCard = UpdateNoticeCard.hasNotice
-            if needsCard != (self.updateCard != nil) {
-                self.render()
-            } else {
-                self.updateCard?.bind(Updater.shared.state)
-            }
-        }
     }
 
     override func viewDidLoad() {
@@ -602,7 +585,6 @@ final class AccountPageController: NSViewController {
         authCode = nil; authSend = nil; authCodeRow = nil
         profAvatar = nil; profName = nil; profEmail = nil; profStatus = nil
         syncSummary = nil; syncQuota = nil; syncBar = nil; syncFoot = nil; syncButton = nil
-        updateCard = nil
         nameField = nil; pencilButton = nil; avatarSlot = nil; nameZone = nil
         pwOld = nil; pwNew = nil; pwConfirm = nil; pwStatus = nil; pwSave = nil
     }
@@ -1062,22 +1044,6 @@ final class AccountPageController: NSViewController {
             pw.widthAnchor.constraint(equalToConstant: 64),
             pw.heightAnchor.constraint(equalToConstant: 23),
         ])
-
-        // 消息区：有更新才出现。原来是突然弹出的 NSAlert，现在收在这里等人看
-        if UpdateNoticeCard.hasNotice {
-            let head = sectionLabel("消息")
-            fullWidth(head, in: stack)
-            stack.setCustomSpacing(5, after: head)
-
-            let card = UpdateNoticeCard()
-            card.onUpdate = { [weak self] in
-                guard self != nil, let r = Updater.shared.noticeRelease else { return }
-                Updater.shared.download(r)
-            }
-            fullWidth(card, in: stack, spacing: 14)
-            card.bind(Updater.shared.state)
-            updateCard = card
-        }
 
         divider(in: stack)
 
@@ -1735,183 +1701,6 @@ final class AccountPageController: NSViewController {
     }
 }
 
-// MARK: - 个人主页里的更新消息卡
-
-/// 替代原来的更新弹窗：常驻在账号面板主页，用户什么时候看到什么时候点。
-/// 高度固定，下载进度刷新时不会把面板顶得一跳一跳。
-final class UpdateNoticeCard: NSView {
-
-    var onUpdate: (() -> Void)?
-
-    /// 没更新、或用户点了「以后再说」时，主页上一行都不占
-    static var hasNotice: Bool { Updater.shared.noticeRelease != nil }
-
-    private let icon = NSImageView()
-    private let titleLabel = NSTextField(labelWithString: "")
-    private let detailLabel = NSTextField(labelWithString: "")
-    private let metaLabel = NSTextField(labelWithString: "")
-    private let action = AccountButton(title: "立即更新")
-    private let later = AccountButton(title: "以后再说", kind: .quiet)
-    private let progress = UsageBar()
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        translatesAutoresizingMaskIntoConstraints = false
-        wantsLayer = true
-        layer?.cornerRadius = 12
-        layer?.borderWidth = 1
-        layer?.borderColor = Brand.accent.withAlphaComponent(0.26).cgColor
-        layer?.backgroundColor = Brand.accent.withAlphaComponent(0.09).cgColor
-        heightAnchor.constraint(equalToConstant: 104).isActive = true
-
-        icon.imageScaling = .scaleProportionallyUpOrDown
-        let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
-        icon.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "新版本")?
-            .withSymbolConfiguration(cfg)
-        icon.contentTintColor = Brand.accent
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(icon)
-
-        titleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
-        // 卡片底是固定的浅色高亮：用固定深墨色，动态色在离屏绘制时会翻白看不见
-        titleLabel.textColor = NSColor(srgbRed: 0.075, green: 0.075, blue: 0.095, alpha: 1)
-        titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(titleLabel)
-
-        detailLabel.font = .systemFont(ofSize: 10.5)
-        detailLabel.textColor = Ink.secondary
-        detailLabel.maximumNumberOfLines = 2
-        detailLabel.lineBreakMode = .byWordWrapping
-        detailLabel.preferredMaxLayoutWidth = 320
-        detailLabel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(detailLabel)
-
-        metaLabel.font = .systemFont(ofSize: 10, weight: .medium)
-        metaLabel.textColor = Brand.accent
-        metaLabel.lineBreakMode = .byTruncatingTail
-        metaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        metaLabel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(metaLabel)
-
-        action.target = self
-        action.action = #selector(updateNow)
-        action.layer?.cornerRadius = 8
-        addSubview(action)
-
-        later.target = self
-        later.action = #selector(snooze)
-        later.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(later)
-
-        progress.translatesAutoresizingMaskIntoConstraints = false
-        progress.isHidden = true
-        addSubview(progress)
-
-        NSLayoutConstraint.activate([
-            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            icon.topAnchor.constraint(equalTo: topAnchor, constant: 11),
-            icon.widthAnchor.constraint(equalToConstant: 16),
-            icon.heightAnchor.constraint(equalToConstant: 16),
-
-            later.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -11),
-            later.topAnchor.constraint(equalTo: topAnchor, constant: 8),
-            later.widthAnchor.constraint(equalToConstant: 62),
-            later.heightAnchor.constraint(equalToConstant: 20),
-
-            titleLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 7),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: later.leadingAnchor, constant: -8),
-            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 10),
-            titleLabel.heightAnchor.constraint(equalToConstant: 18),
-
-            detailLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            detailLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            detailLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: -4),
-            detailLabel.heightAnchor.constraint(lessThanOrEqualToConstant: 34),
-
-            action.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -11),
-            action.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -9),
-            action.widthAnchor.constraint(equalToConstant: 84),
-            action.heightAnchor.constraint(equalToConstant: 26),
-
-            metaLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            metaLabel.trailingAnchor.constraint(lessThanOrEqualTo: action.leadingAnchor, constant: -8),
-            metaLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
-            metaLabel.heightAnchor.constraint(equalToConstant: 14),
-
-            progress.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            progress.widthAnchor.constraint(equalToConstant: 140),
-            progress.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -13),
-            progress.heightAnchor.constraint(equalToConstant: 4),
-        ])
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
-
-    func bind(_ state: Updater.State) {
-        switch state {
-        case .available(let r):
-            titleLabel.stringValue = r.mandatory ? "需要更新到 \(r.displayName)" : "新版本 \(r.displayName) 可用"
-            let fallback = r.mandatory ? "这个版本包含必须装上的修复。" : "修了些问题、手感更顺。"
-            detailLabel.stringValue = r.notes.isEmpty ? fallback : r.notes
-            metaLabel.stringValue = r.sizeText.isEmpty
-                ? "点「立即更新」会自动下载装好"
-                : "安装包 \(r.sizeText) · 自动下载装好"
-            metaLabel.isHidden = false
-            progress.isHidden = true
-            action.updateTitle("立即更新")
-            action.setEnabled(true)
-            later.isHidden = false
-
-        case .downloading(let r, let p):
-            titleLabel.stringValue = "正在下载 \(r.displayName)…"
-            detailLabel.stringValue = "下载完会自动装好并重开，不用你动手。"
-            metaLabel.isHidden = true
-            progress.isHidden = false
-            progress.ratio = p
-            action.updateTitle("下载中…")
-            action.setEnabled(false)
-            later.isHidden = true
-
-        case .ready(let r, _):
-            titleLabel.stringValue = "\(r.displayName) 已下载"
-            detailLabel.stringValue = "马上就装好，装完 Dòng 会自动重开。"
-            metaLabel.isHidden = true
-            progress.isHidden = false
-            progress.ratio = 1
-            action.updateTitle("安装中…")
-            action.setEnabled(false)
-            later.isHidden = true
-
-        case .installing(let r):
-            titleLabel.stringValue = "正在安装 \(r.displayName)…"
-            detailLabel.stringValue = "正在替换应用，装好会自动重开。"
-            metaLabel.isHidden = true
-            progress.isHidden = false
-            progress.ratio = 1
-            action.updateTitle("安装中…")
-            action.setEnabled(false)
-            later.isHidden = true
-
-        default:
-            titleLabel.stringValue = "有新版本"
-            detailLabel.stringValue = ""
-            metaLabel.isHidden = true
-            progress.isHidden = true
-            action.updateTitle("立即更新")
-            action.setEnabled(false)
-            later.isHidden = true
-        }
-    }
-
-    @objc private func updateNow() { onUpdate?() }
-
-    @objc private func snooze() {
-        guard let r = Updater.shared.noticeRelease else { return }
-        r.snooze()
-    }
-}
 
 // MARK: - 改名的键盘行为
 
@@ -1927,5 +1716,164 @@ extension AccountPageController: NSTextFieldDelegate {
             return true
         }
         return false
+    }
+}
+
+// MARK: - 壁纸库里的新版本横幅
+
+/// 浮在壁纸库底栏上方右侧的醒目小横幅，只在有更新时出现。
+/// 点主体 → 打开账号页看详情；点叉叉 → 三天内不再提醒（snooze）。
+final class UpdateBanner: NSView {
+
+    var onOpen: (() -> Void)?
+    var onClose: (() -> Void)?
+
+    private let icon = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let subLabel = NSTextField(labelWithString: "")
+    private let closeButton = NSButton()
+    /// 浅色实底卡片（跟主页那张详情卡同一路子）：深色壁纸上对比强、字清楚
+    private let bg = NSView()
+    private var hovered = false { didSet { restyle() } }
+    private var tracking: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.30
+        layer?.shadowRadius = 14
+        layer?.shadowOffset = CGSize(width: 0, height: -4)
+
+        // 背景：圆角浅暖白，铺满；阴影画在 self.layer 上（所以这里不裁 self）
+        bg.wantsLayer = true
+        bg.layer?.cornerRadius = 16
+        bg.layer?.masksToBounds = true
+        bg.layer?.backgroundColor = NSColor(srgbRed: 0.965, green: 0.957, blue: 0.940, alpha: 1).cgColor
+        bg.layer?.borderWidth = 1
+        bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.60).cgColor
+        bg.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(bg)
+        NSLayoutConstraint.activate([
+            bg.leadingAnchor.constraint(equalTo: leadingAnchor),
+            bg.trailingAnchor.constraint(equalTo: trailingAnchor),
+            bg.topAnchor.constraint(equalTo: topAnchor),
+            bg.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+
+        icon.imageScaling = .scaleProportionallyUpOrDown
+        let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        icon.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "新版本")?
+            .withSymbolConfiguration(cfg)
+        icon.contentTintColor = Brand.accent
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(icon)
+
+        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        // 浅色底 → 固定深墨字，任何壁纸下都清楚
+        titleLabel.textColor = NSColor(srgbRed: 0.11, green: 0.11, blue: 0.13, alpha: 1)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(titleLabel)
+
+        subLabel.font = .systemFont(ofSize: 11)
+        subLabel.textColor = NSColor(srgbRed: 0.44, green: 0.43, blue: 0.42, alpha: 1)
+        subLabel.lineBreakMode = .byTruncatingTail
+        subLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(subLabel)
+
+        closeButton.bezelStyle = .regularSquare
+        closeButton.isBordered = false
+        closeButton.imagePosition = .imageOnly
+        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold))
+        closeButton.contentTintColor = NSColor(srgbRed: 0.50, green: 0.49, blue: 0.48, alpha: 0.9)
+        closeButton.target = self
+        closeButton.action = #selector(closeTapped)
+        closeButton.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(closeButton)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 56),
+            widthAnchor.constraint(equalToConstant: 282),
+
+            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 13),
+            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 18),
+            icon.heightAnchor.constraint(equalToConstant: 18),
+
+            closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            closeButton.topAnchor.constraint(equalTo: topAnchor, constant: 9),
+            closeButton.widthAnchor.constraint(equalToConstant: 16),
+            closeButton.heightAnchor.constraint(equalToConstant: 16),
+
+            titleLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 9),
+            titleLabel.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -6),
+            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 11),
+
+            subLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            subLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            subLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 3),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    /// 根据当前更新状态刷新文案；返回是否应该显示
+    @discardableResult
+    func refresh() -> Bool {
+        guard let r = Updater.shared.noticeRelease else {
+            isHidden = true
+            return false
+        }
+        isHidden = false
+        switch Updater.shared.state {
+        case .downloading(_, let p):
+            titleLabel.stringValue = "正在下载 \(r.displayName)…"
+            subLabel.stringValue = "\(Int(p * 100))% · 下完自动装好"
+        case .ready, .installing:
+            titleLabel.stringValue = "\(r.displayName) 正在安装…"
+            subLabel.stringValue = "装好会自动重开"
+        default:
+            titleLabel.stringValue = "新版本 \(r.displayName) 可用"
+            subLabel.stringValue = "点击立即更新 · 自动下载装好"
+        }
+        return true
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = tracking { removeTrackingArea(t) }
+        let t = NSTrackingArea(rect: bounds,
+                               options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                               owner: self, userInfo: nil)
+        addTrackingArea(t)
+        tracking = t
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovered = true
+        NSCursor.pointingHand.push()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+        NSCursor.pop()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onOpen?()
+    }
+
+    private func restyle() {
+        // 悬停时投影加重，给个"抬起来"的反馈
+        layer?.shadowOpacity = hovered ? 0.42 : 0.30
+        closeButton.contentTintColor = NSColor(srgbRed: 0.30, green: 0.29, blue: 0.28,
+                                               alpha: hovered ? 1.0 : 0.75)
+    }
+
+    @objc private func closeTapped() {
+        onClose?()
     }
 }

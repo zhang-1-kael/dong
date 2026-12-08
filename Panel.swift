@@ -199,6 +199,37 @@ final class MenuBarSway {
     /// 调试用：一共轮播了多少帧
     private(set) var tickCount = 0
 
+    // MARK: 导入进度：把果冻当进度条用
+    //
+    // 贴链接导入的时候，右下角那个浮层已经删掉了（用户要求桌面干净），
+    // 所以进度改由菜单栏这颗果冻承担：**从下往上填**，没填到的地方是白色，
+    // 填满之后恢复成原来的橙色，表示「加好了」。
+    //
+    // 做法不是预先录一堆视频帧，而是**每帧现画**：
+    // 拿已经合成好的摇摆帧当形状遮罩，白色垫底、原图裁到水位以下。
+    // 这样 30 帧摇摆动画一帧都不用重做，画面还永远是「正在晃 + 正在填」的叠加。
+
+    /// nil = 不显示进度，用普通果冻帧
+    private var progress: Double?
+
+    /// 图案在画布里的上下边界（点）。水线按这个范围走，
+    /// 才是从果冻底边升到顶边，而不是从画布边缘开始漂。
+    private static let artBounds = measureArtBounds()
+
+    /// 染色后的剪影缓存：同一帧的「白版 / 描边版」只算一次。
+    private static var silhouetteCache: [String: NSImage] = [:]
+
+    /// 设置填充进度。传 nil 恢复普通图标。
+    ///
+    /// 进度按 1% 取整再比较：下载回调一秒能来十几次，不取整会一直在重绘。
+    func setProgress(_ p: Double?) {
+        let next = p.map { max(0, min(1, ($0 * 100).rounded() / 100)) }
+        guard next != progress else { return }
+        progress = next
+        // 立刻换一帧，别等下一个 tick（下载卡在最后 1% 时会有明显延迟）
+        if let button { button.image = imageForCurrentFrame() ?? button.image }
+    }
+
     private var reduceMotion: Bool {
         NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }
@@ -211,10 +242,14 @@ final class MenuBarSway {
         if target == .off {
             stop()
             // 停下来也用同一套 21pt 画布的 0° 帧，菜单栏宽度才不会跟着状态跳一下
-            button.image = frames(for: .calm).first ?? image
+            button.image = imageForCurrentFrame() ?? image
             return
         }
-        if timer != nil, mood == target { return }
+        if timer != nil, mood == target {
+            // 已经在晃了，情绪没变：但进度可能刚变过，补画一帧
+            button.image = imageForCurrentFrame() ?? button.image
+            return
+        }
         start(target)
     }
 
@@ -239,7 +274,7 @@ final class MenuBarSway {
         }
         frameIndex = 0
         tickCount = 0
-        button.image = frames[0]
+        button.image = imageForCurrentFrame() ?? frames[0]
         // 30 帧正好一个来回：平时 2 秒晃一次，后台干活时加快到 1.25 秒，幅度不变
         let interval: TimeInterval = (m == .busy) ? 1.0 / 24 : 1.0 / 15
         // .common 模式：光标在别处拖拽 / 菜单跟踪时也别僵住
@@ -252,8 +287,17 @@ final class MenuBarSway {
     private func tick() {
         guard let button, !frames.isEmpty else { return }
         frameIndex = (frameIndex + 1) % frames.count
-        button.image = frames[frameIndex]
+        button.image = imageForCurrentFrame() ?? frames[frameIndex]
         tickCount += 1
+    }
+
+    /// 当前该显示的那一帧：有进度就现画一张「填到水位」的，没有就用原帧。
+    private func imageForCurrentFrame() -> NSImage? {
+        let list = frames.isEmpty ? frames(for: mood == .off ? .calm : mood) : frames
+        guard !list.isEmpty else { return baseImage }
+        let idx = frameIndex % list.count
+        guard let p = progress else { return list[idx] }
+        return Self.filled(list[idx], progress: p)
     }
 
     /// 一整个来回的帧。优先用真果冻动画帧（JellyMenu-*，每一帧都是弯曲形变过的），
@@ -290,6 +334,20 @@ final class MenuBarSway {
                 let name = "\(dir)/\(tag)-\(String(format: "%02d", i)).png"
                 try? png.write(to: URL(fileURLWithPath: name))
             }
+        }
+
+        // 顺便把「进度填充」各档也导出来，肉眼核对水线位置和描边
+        let base = frames(for: .busy)
+        if let first = base.first {
+            for p in [0.0, 0.25, 0.5, 0.75, 0.92] {
+                let img = Self.filled(first, progress: p)
+                guard let tiff = img.tiffRepresentation,
+                      let rep = NSBitmapImageRep(data: tiff),
+                      let png = rep.representation(using: .png, properties: [:]) else { continue }
+                let name = "\(dir)/fill-\(String(format: "%02d", Int(p * 100))).png"
+                try? png.write(to: URL(fileURLWithPath: name))
+            }
+            print("[sway] fill 样例已导出（图案上下范围 y=\(String(format: "%.1f", Self.artBounds.origin.y)) h=\(String(format: "%.1f", Self.artBounds.height))）")
         }
     }
 
@@ -336,6 +394,188 @@ final class MenuBarSway {
         img.addRepresentation(rep)
         img.isTemplate = false
         return img
+    }
+
+    // MARK: 进度填充
+
+    /// 画一张「填到水位」的果冻。
+    ///
+    /// 三层叠出来：
+    /// 1. 白色实心 —— 没填到的部分
+    /// 2. **深色细节（描边 + 眼睛）** —— 从原图按亮度抠出来，永远压在最上面。
+    ///    这一层是必须的：只用白色剪影的话眼睛会跟着一起消失，整颗变成白团子。
+    ///    用户明确要求「填充的时候眼睛至少也要在」。
+    /// 3. 原图裁到水位以下 —— 已填到的部分，橙色、带高光，跟平时一模一样
+    ///
+    /// 满格时直接返回原图，省得白色边缘透出一圈毛边。
+    private static func filled(_ base: NSImage, progress: Double) -> NSImage {
+        if progress >= 0.995 { return base }
+
+        let scale: CGFloat = 2
+        let px = Int(canvas * scale)
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return base }
+        // 必须先定「点」尺寸再建上下文！反过来的话上下文按 48pt 算 CTM，
+        // 画进 24×24 的矩形只会落在左下角、还缩了一半（这个坑踩过一次）。
+        rep.size = NSSize(width: canvas, height: canvas)
+        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return base }
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        ctx.cgContext.interpolationQuality = .high
+
+        let full = NSRect(x: 0, y: 0, width: canvas, height: canvas)
+        // 1. 未填充：白色
+        if let white = silhouette(base, color: .white, grow: 1.0) {
+            white.draw(in: full)
+        }
+        // 2. 深色细节：描边和眼睛，不管填到哪儿都得在
+        if let dark = darkLayer(base) {
+            dark.draw(in: full)
+        }
+        // 3. 已填充：原图裁到水位以下（NSGraphicsContext 原点在左下角，正好是从下往上）
+        let level = artBounds.origin.y + artBounds.height * CGFloat(progress)
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(rect: NSRect(x: 0, y: 0, width: canvas,
+                                  height: max(0, level))).addClip()
+        base.draw(in: full)
+        NSGraphicsContext.restoreGraphicsState()
+
+        NSGraphicsContext.restoreGraphicsState()
+
+        let img = NSImage(size: NSSize(width: canvas, height: canvas))
+        img.addRepresentation(rep)
+        img.isTemplate = false
+        return img
+    }
+
+    /// 把一帧里的「深色部分」单独抠出来：深色描边 + 眼睛。
+    ///
+    /// 按亮度做蒙版 —— 越暗越不透明，橙色和高光全透明。
+    /// 白色填充盖上去之后，眼睛和描边依旧黑得清楚，不会被一起刷白。
+    ///
+    /// 结果按帧缓存：30 帧各算一次就够，24fps 轮播时不会重复逐像素扫。
+    private static func darkLayer(_ base: NSImage) -> NSImage? {
+        let key = "dark-\(ObjectIdentifier(base).hashValue)"
+        if let hit = silhouetteCache[key] { return hit }
+
+        guard let tiff = base.tiffRepresentation,
+              let src = NSBitmapImageRep(data: tiff),
+              let srcData = src.bitmapData else { return nil }
+        let w = src.pixelsWide, h = src.pixelsHigh
+        let bpr = src.bytesPerRow, spp = max(1, src.samplesPerPixel)
+        guard w > 0, h > 0, spp >= 4 else { return nil }
+
+        guard let outRep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let outData = outRep.bitmapData else { return nil }
+        outRep.size = NSSize(width: canvas, height: canvas)
+
+        // 亮度 0.12 以下算纯黑，0.40 以上完全透明
+        let floorL = 0.12, ceilL = 0.40
+        // 跟原图描边同一个深棕，不要纯黑，不然比原图重
+        let inkR = 38.0, inkG = 26.0, inkB = 20.0
+
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = y * bpr + x * spp
+                let a = Double(srcData[i + 3]) / 255
+                if a < 0.02 { outData[i + 3] = 0; continue }
+                // NSBitmapImageRep 存的是预乘值，先除回原色再算亮度
+                let r = Double(srcData[i]) / 255 / a
+                let g = Double(srcData[i + 1]) / 255 / a
+                let b = Double(srcData[i + 2]) / 255 / a
+                let lum = 0.299 * r + 0.587 * g + 0.114 * b
+                var k = (ceilL - lum) / (ceilL - floorL)
+                k = max(0, min(1, k)) * a
+                if k < 0.02 { outData[i + 3] = 0; continue }
+                outData[i] = UInt8(inkR * k)
+                outData[i + 1] = UInt8(inkG * k)
+                outData[i + 2] = UInt8(inkB * k)
+                outData[i + 3] = UInt8(k * 255)
+            }
+        }
+
+        let img = NSImage(size: NSSize(width: canvas, height: canvas))
+        img.addRepresentation(outRep)
+        img.isTemplate = false
+        silhouetteCache[key] = img
+        return img
+    }
+
+    /// 把一帧染成纯色剪影（保留 alpha）。`grow` > 1 是放大一点做描边用。
+    ///
+    /// 结果按「帧 + 颜色 + 倍数」缓存：同一帧的白版和描边版整个生命周期只算一次，
+    /// 24fps 轮播时就不用每秒重复几十次位图运算。
+    private static func silhouette(_ base: NSImage, color: NSColor, grow: CGFloat) -> NSImage? {
+        let key = "\(ObjectIdentifier(base).hashValue)-\(color.description)-\(grow)"
+        if let hit = silhouetteCache[key] { return hit }
+
+        let scale: CGFloat = 2
+        let px = Int(canvas * scale)
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
+        // 同上：先定尺寸再建上下文，否则整张图会缩到左下角
+        rep.size = NSSize(width: canvas, height: canvas)
+        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        ctx.cgContext.interpolationQuality = .high
+        let w = canvas * grow
+        base.draw(in: NSRect(x: (canvas - w) / 2, y: (canvas - w) / 2, width: w, height: w),
+                  from: .zero, operation: .sourceOver, fraction: 1)
+        // 只保留图案本身的不透明区域，再整体上色
+        ctx.cgContext.setBlendMode(.sourceIn)
+        color.setFill()
+        NSRect(x: 0, y: 0, width: canvas, height: canvas).fill()
+        NSGraphicsContext.restoreGraphicsState()
+
+        let img = NSImage(size: NSSize(width: canvas, height: canvas))
+        img.addRepresentation(rep)
+        img.isTemplate = false
+        silhouetteCache[key] = img
+        return img
+    }
+
+    /// 量出图案在画布里的上下范围（点）。水线按这个走才不会「漂」在画布边缘。
+    private static func measureArtBounds() -> NSRect {
+        guard let base = composed.first,
+              let tiff = base.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let px = rep.bitmapData else {
+            return NSRect(x: 0, y: 0, width: canvas, height: canvas)
+        }
+        let w = rep.pixelsWide, h = rep.pixelsHigh
+        let bpr = rep.bytesPerRow, spp = max(1, rep.samplesPerPixel)
+        guard w > 0, h > 0, spp >= 4 else {
+            return NSRect(x: 0, y: 0, width: canvas, height: canvas)
+        }
+        var minRow = h, maxRow = -1
+        for y in 0..<h {
+            let rowStart = y * bpr
+            for x in 0..<w {
+                let a = px[rowStart + x * spp + (spp - 1)]
+                if a > 24 {
+                    if y < minRow { minRow = y }
+                    if y > maxRow { maxRow = y }
+                }
+            }
+        }
+        guard maxRow >= minRow else {
+            return NSRect(x: 0, y: 0, width: canvas, height: canvas)
+        }
+        // 位图行是从上往下数的，画布坐标是从下往上，这里翻一次
+        let scaleY = CGFloat(h) / canvas
+        let bottom = (CGFloat(h - 1 - maxRow)) / scaleY
+        let top = (CGFloat(h - 1 - minRow)) / scaleY
+        return NSRect(x: 0, y: bottom, width: canvas, height: max(1, top - bottom))
     }
 }
 

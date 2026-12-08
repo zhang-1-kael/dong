@@ -11,11 +11,20 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/bin"
 
 echo "==> 编译 Swift"
 swiftc -O -o "$APP/Contents/MacOS/VideoWallpaper" \
-  main.swift Downloader.swift DouyinWebFetcher.swift LockScreen.swift Transcoder.swift LibraryWindow.swift Panel.swift Presets.swift Analytics.swift Updater.swift FrameHealth.swift Tuning.swift PerfectLoopInstaller.swift PlaybackPolicy.swift WebWallpaper.swift Rotation.swift Account.swift SyncEngine.swift SyncCenter.swift AccountUI.swift AccountWindow.swift DynamicLockScreen.swift LibraryOwner.swift \
+  main.swift Downloader.swift DouyinWebFetcher.swift InstantPreview.swift BilibiliFastPreview.swift LockScreen.swift Transcoder.swift LibraryWindow.swift Panel.swift Presets.swift Analytics.swift Updater.swift FrameHealth.swift Tuning.swift PerfectLoopInstaller.swift PlaybackPolicy.swift WebWallpaper.swift Rotation.swift Account.swift SyncEngine.swift SyncCenter.swift AccountUI.swift AccountWindow.swift DynamicLockScreen.swift LibraryOwner.swift \
   -framework Cocoa -framework AVFoundation -framework WebKit -framework Security
 
 echo "==> 组装 App Bundle"
 cp Info.plist "$APP/Contents/Info.plist"
+
+# 构建渠道标记：给 QA / 内测打的包写进 Info.plist，App 会据此给 install_id 自动加前缀
+# （`qa-<uuid>`），看板按前缀整批隔离测试机，不用再人肉往每台机器预置 install-id 文件。
+# 正式发布不设 VW_CHANNEL，包里就没有这个键，install_id 仍是纯 UUID。
+if [ -n "$VW_CHANNEL" ] && [ "$VW_CHANNEL" != "stable" ]; then
+  /usr/libexec/PlistBuddy -c "Delete :BuildChannel" "$APP/Contents/Info.plist" 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Add :BuildChannel string $VW_CHANNEL" "$APP/Contents/Info.plist"
+  echo "==> 构建渠道：$VW_CHANNEL（install_id 自动带 $VW_CHANNEL- 前缀）"
+fi
 if [ -f build/wallpaper.mp4 ]; then
   cp build/wallpaper.mp4 "$APP/Contents/Resources/wallpaper.mp4"
 fi

@@ -126,7 +126,8 @@ final class Analytics {
     private static var isAutomationRun: Bool {
         let keys = ["VW_PANEL_SHOT", "VW_DUMP_MENU", "VW_SNAPSHOT", "VW_PRESETS_TEST",
                     "VW_NO_ANALYTICS", "VW_GALLERY_DEBUG", "VW_IMPORT_TEST",
-                    "VW_SWAY_DUMP", "VW_SWAY_TEST", "VW_ANALYTICS_TEST"]
+                    "VW_SWAY_DUMP", "VW_SWAY_TEST", "VW_ANALYTICS_TEST",
+                    "VW_PREVIEW_TEST"]
         return keys.contains { ProcessInfo.processInfo.environment[$0] != nil }
     }
 
@@ -324,14 +325,38 @@ final class Analytics {
         try? fm.removeItem(at: idFile)
     }
 
+    /// 这个包是哪条渠道出的：Info.plist 里没有 `BuildChannel` 就是正式发布版。
+    ///
+    /// 为什么要这个东西：看板靠 install_id 前缀隔离测试机，但以前前缀只能人肉往
+    /// 每台机器预置一个 `qa-xxx` 文件 —— 新加一台测试机忘了预置，它就以纯 UUID
+    /// 混进真实数据里（3.56 就是漏了 6 台）。改成构建时把渠道写进包里，
+    /// 只要是测试渠道的包，install_id 自己就会带前缀，不再依赖谁记得去做。
+    private static var buildChannel: String? {
+        guard let raw = Bundle.main.object(forInfoDictionaryKey: "BuildChannel") as? String else {
+            return nil
+        }
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return (t.isEmpty || t == "stable") ? nil : t
+    }
+
     /// 首次调用时生成，之后一直用同一个
     @discardableResult
     private func installID() -> String {
+        let prefix = Self.buildChannel.map { "\($0)-" }
         if let s = try? String(contentsOf: idFile, encoding: .utf8) {
             let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
-            if t.count >= 8 { return t }
+            if t.count >= 8 {
+                // 渠道包遇到「裸 UUID」就地补前缀：老测试机、或者装过正式版再换测试版的机器，
+                // 都会是这种形态。只补一次，补完就原样返回，不会每次启动都变 ID。
+                if let prefix, !t.hasPrefix(prefix) {
+                    let fixed = prefix + t
+                    try? fixed.write(to: idFile, atomically: true, encoding: .utf8)
+                    return fixed
+                }
+                return t
+            }
         }
-        let s = UUID().uuidString
+        let s = (prefix ?? "") + UUID().uuidString
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         try? s.write(to: idFile, atomically: true, encoding: .utf8)
         return s

@@ -73,6 +73,8 @@ final class DouyinWebFetcher: NSObject, WKScriptMessageHandler, WKNavigationDele
     /// 页面心跳探针最近一次回报的状态：当前 URL + 页面标题。
     /// JS 被系统节流（App Nap / occlusion）时心跳会停——超时报错时靠它还原页面死在哪一步。
     private var pageState: (url: String, title: String)?
+    /// 秒播放：直链一截获就回调（不等下载完），外面可以先把画面播起来
+    var onResolved: ((URL, [String: String]) -> Void)?
     /// 图文笔记没有详情接口时，从 SSR 页面 DOM 里捞到的素材直链（视频轨/静态图）。
     private var ssrCandidates: [(kind: String, w: Int, h: Int, url: String)] = []
 
@@ -119,6 +121,19 @@ final class DouyinWebFetcher: NSObject, WKScriptMessageHandler, WKNavigationDele
                 }
                 guard !media.urls.isEmpty || !media.stillImageURLs.isEmpty else {
                     throw Failure(message: "这条内容没有可下载的视频或图片，请换一条链接。")
+                }
+                // 秒播放：直链一拿到就交出去，桌面可以先播起来，下载在后面继续。
+                // media.urls 已按画质降序排好，第一条就是最清晰的那条视频流。
+                if let first = media.urls.first, let direct = URL(string: first) {
+                    DispatchQueue.main.async {
+                        var headers: [String: String] = [
+                            "User-Agent": Self.ua,
+                            "Referer": "https://www.douyin.com/",
+                            "Accept": "*/*",
+                        ]
+                        if !self.cookieHeader.isEmpty { headers["Cookie"] = self.cookieHeader }
+                        self.onResolved?(direct, headers)
+                    }
                 }
                 Self.diag("第 \(index + 1) 轮截获详情：\(media.urls.count) 条视频候选、\(media.stillImageURLs.count) 张静态图")
                 let result = try downloadMedia(media, into: dir)

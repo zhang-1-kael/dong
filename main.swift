@@ -163,10 +163,16 @@ struct RenderPlan {
 /// 在小图上模糊和在全屏上模糊差着几百倍的像素数，而结果反正都要被拉成一片雾。
 /// 生成一次，之后播放期间零成本。
 enum BackdropBlur {
-    static func make(from video: URL, radius: Double,
+    static func make(from video: URL, radius: Double, headers: [String: String] = [:],
                      completion: @escaping (NSImage?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
-            let asset = AVURLAsset(url: video)
+            let asset: AVURLAsset
+            if headers.isEmpty {
+                asset = AVURLAsset(url: video)
+            } else {
+                // 远端直链：没请求头就读不到画面，取帧会白跑一趟
+                asset = AVURLAsset(url: video, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+            }
             let gen = AVAssetImageGenerator(asset: asset)
             gen.appliesPreferredTrackTransform = true
             gen.maximumSize = CGSize(width: 320, height: 320)
@@ -266,6 +272,9 @@ enum Source {
         if let items = try? fm.contentsOfDirectory(at: libraryDir, includingPropertiesForKeys: nil) {
             list = applySavedOrder(items
                 .filter { videoExts.contains($0.pathExtension.lowercased()) }
+                // 转码中的临时文件（.vw-staging-*.mp4）不是素材：它在素材库外面，
+                // 这里再挡一道，防止别处写错目录时把它当成正式壁纸收进来。
+                .filter { !$0.lastPathComponent.hasPrefix(".vw-staging-") }
                 .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending })
         }
         // 网页 / 流媒体壁纸（dongweb://<id>）排在本地文件后面，暂不参与拖动重排
@@ -390,6 +399,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // 网页壁纸的 lastPathComponent 是空的（host 才是 id），单独记
             let key = url.isFileURL ? url.lastPathComponent : url.absoluteString
             UserDefaults.standard.set(key, forKey: "currentWallpaperName")
+            // 画面微调（倍速/循环片段/明暗）是按壁纸各存各的，切壁纸时要把当前作用域切过去，
+            // 否则调一张会把别的也带成同一个值
+            Tuning.currentWallpaperKey = Tuning.key(for: url)
         }
     }
     private var windows: [WallpaperWindow] = []
@@ -569,6 +581,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                $0.isFileURL ? $0.lastPathComponent == name : $0.absoluteString == name
            }) {
             index = i
+        }
+        // 兜底：恢复失败或本来就是第 0 条时 index 不会变化、didSet 不触发，
+        // 这里显式定一次作用域，免得刚启动调倍速写到"没有壁纸"的全局槽里。
+        if videos.indices.contains(index) {
+            Tuning.currentWallpaperKey = Tuning.key(for: videos[index])
         }
 
         // 调试用：VW_RENAME_TEST=新名字 在隔离 support 目录里跑一遍改名，打印前后状态后退出
@@ -789,6 +806,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let dir = ProcessInfo.processInfo.environment["VW_SWAY_DUMP"] {
             MenuBarSway.shared.dumpFrames(to: dir)
             exit(0)
+        }
+
+        // 调试用：VW_FILL_DEMO=0.5 让菜单栏果冻停在某个填充进度（核对水位和描边）
+        if let v = ProcessInfo.processInfo.environment["VW_FILL_DEMO"], let p = Double(v) {
+            MenuBarSway.shared.setProgress(p)
         }
 
         // 调试用：VW_SWAY_TEST=1 跑 1.2 秒，回报果冻轮播了几帧
@@ -1049,6 +1071,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        // 调试用：VW_PREVIEW_TEST=<链接> 走一遍「秒播放」全流程，每一步都打出来
+        // （贴链接 → 直链解析 → 桌面换成预览 → 下载 → 处理 → 换上正式壁纸）
+        if let raw = ProcessInfo.processInfo.environment["VW_PREVIEW_TEST"], raw.isEmpty == false {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                print("[preview-test] 开始 link=\(raw)")
+                if !self.isShowing { self.setEnabled(true, via: "onboarding") }
+                self.importLink(raw, background: true)
+            }
+            for (label, delay) in [("3秒", 3.0), ("8秒", 8.0), ("15秒", 15.0),
+                                   ("25秒", 25.0), ("45秒", 45.0), ("70秒", 70.0),
+                                   ("100秒", 100.0), ("135秒", 135.0), ("170秒", 170.0),
+                                   ("205秒", 205.0), ("240秒", 240.0)] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                    let t = self.players.first.map { String(format: "%.1f", CMTimeGetSeconds($0.currentTime())) } ?? "-"
+                    print("[preview-test] \(label) 预览=\(self.previewSource != nil) "
+                          + "接管=\(self.previewOwnsDesktop) 窗口=\(self.windows.count) "
+                          + "正在播=\(self.currentName) 播放头=\(t) 素材=\(self.videos.count)")
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 250) {
+                print("[preview-test] 结束 预览=\(self.previewSource != nil) 正在播=\(self.currentName)")
+                exit(0)
+            }
+        }
+
+        // 调试用：VW_PREVIEW_FAKE_IMPORT=<本地mp4> —— 不走网络，直接拿一个本地文件
+        // 当作「已经处理好的成片」，验证「预览 → 自动换成正式壁纸 → 位置接续」这段收尾。
+        // 收尾逻辑跟网络无关，单独拆出来测才不受 CDN / bot 验证的干扰。
+        if let fake = ProcessInfo.processInfo.environment["VW_PREVIEW_FAKE_IMPORT"], fake.isEmpty == false {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                print("[preview-test] 假导入开始 file=\((fake as NSString).lastPathComponent)")
+                if !self.isShowing { self.setEnabled(true, via: "onboarding") }
+                // 假装直链已经解析好了：直接进入预览准备
+                let url = URL(fileURLWithPath: (fake as NSString).expandingTildeInPath)
+                let src = PreviewSource(url: url, headers: [:])
+                self.beginPreview(src)
+            }
+            for (label, delay) in [("2秒", 2.0), ("5秒", 5.0), ("10秒", 10.0),
+                                   ("20秒", 20.0), ("35秒", 35.0)] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                    let t = self.players.first.map { String(format: "%.1f", CMTimeGetSeconds($0.currentTime())) } ?? "-"
+                    print("[preview-test] \(label) 预览=\(self.previewSource != nil) "
+                          + "接管=\(self.previewOwnsDesktop) 窗口=\(self.windows.count) "
+                          + "正在播=\(self.currentName) 播放头=\(t) 素材=\(self.videos.count)")
+                }
+            }
+            // 12 秒时模拟「下载转码完成」：把本地文件当作成片塞进库，走真正的收尾路径
+            DispatchQueue.main.asyncAfter(deadline: .now() + 12) {
+                let url = URL(fileURLWithPath: (fake as NSString).expandingTildeInPath)
+                self.videos = Source.load()
+                print("[preview-test] 模拟导入完成：out=\(url.lastPathComponent) videos=\(self.videos.count)")
+                if self.previewOwnsDesktop || self.previewPending {
+                    let ratio = self.capturePreviewRatio()
+                    print("[preview-test] 收尾：ratio=\(ratio.map { String(format: "%.3f", $0) } ?? "nil")")
+                    self.endPreview(finalVideo: nil, restoreIndex: false)
+                    self.applyFinalWallpaper(url, startRatio: ratio)
+                    print("[preview-test] 收尾后：预览=\(self.previewSource != nil) idx=\(self.index) 播=\(self.currentName)")
+                } else {
+                    print("[preview-test] 收尾条件不满足：owns=\(self.previewOwnsDesktop) pending=\(self.previewPending)")
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 40) {
+                let t = self.players.first.map { String(format: "%.1f", CMTimeGetSeconds($0.currentTime())) } ?? "-"
+                print("[preview-test] 结束 预览=\(self.previewSource != nil) 正在播=\(self.currentName) 播放头=\(t)")
+                exit(0)
+            }
+        }
+
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(screenChanged),
@@ -1149,7 +1239,231 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var currentName: String {
-        currentVideo?.deletingPathExtension().lastPathComponent ?? "（没有素材）"
+        if previewSource != nil { return "预览中" }
+        return currentVideo?.deletingPathExtension().lastPathComponent ?? "（没有素材）"
+    }
+
+    // MARK: 秒播放（边下边播）
+
+    /// 预览期间桌面上播的是远端直链；nil = 正常播库里那张
+    private var previewSource: PreviewSource?
+    /// 远端 item 已经准备好、正在等它的第一帧（还没接管桌面）
+    private var previewPending = false
+    /// 已经 readyToPlay 的预览 item：接管桌面时直接复用，省得再发一次请求
+    private var preparedPreviewItem: AVPlayerItem?
+    /// 预览前库里播的是第几张（预览没成时还原回它）
+    private var previewBackupIndex: Int?
+    /// 预览有没有真的接管过桌面。接过了，导入完成就得把正式壁纸还回去。
+    private var previewOwnsDesktop = false
+    /// 下载进度（浮层用）
+    private var previewProgress: Double = 0
+    /// 预览那条远端直链的总时长（秒）。用来把「预览播到哪」换算成比例，
+    /// 好在换成正式壁纸时从同一个相对位置接着播。
+    private var previewDuration: Double = 0
+    /// 换成正式壁纸后要从预览的进度接着播（0~1 的比例）。
+    /// 只用一次：rebuildBody 消费掉就作废，所以不会漏到别的重建上。
+    private var pendingStartRatio: Double?
+    /// 盯住预览 item 的状态：远端流拉不动时要收摊，不能留一块黑屏
+    private var previewItemObservation: NSKeyValueObservation?
+    /// 预热播放器：预览 item 的「临时代手」。
+    ///
+    /// 为什么必须有它：AVPlayerItem 只有挂在某个 AVPlayer 上才会真的发起加载。
+    /// 光创建 item 然后观察它的 status，status 会永远停在 .unknown —— 流根本没开始拉。
+    /// 所以先用这个播放器把流预热起来，等 readyToPlay 再摘下来交给正式播放器
+    /// （热好的 item 交出去是瞬时的，不用重新拉，实测 0 秒）。
+    private var previewWarmPlayer: AVPlayer?
+
+    /// 桌面上这一秒真正在播的东西：预览期间是远端直链 + 请求头。
+    private var displaySource: (url: URL, headers: [String: String])? {
+        if let p = previewSource { return (p.url, p.headers) }
+        guard let v = currentVideo else { return nil }
+        return (v, [:])
+    }
+
+    /// 某个地址要带的请求头（只有预览那张远端地址有）
+    private func headers(for url: URL) -> [String: String] {
+        if let p = previewSource, p.url == url { return p.headers }
+        return [:]
+    }
+
+    /// 远端直链拿到了：先把它准备好，等真的能播了再接管桌面
+    private func beginPreview(_ src: PreviewSource) {
+        let dbg = ProcessInfo.processInfo.environment["VW_PREVIEW_TEST"] != nil
+        if dbg { print("[preview-dbg] beginPreview url=\(src.url.absoluteString.prefix(60)) isShowing=\(isShowing) pending=\(previewPending)") }
+        guard !previewPending, previewSource == nil else { return }   // 已经在预览了
+        guard isShowing else {
+            if dbg { print("[preview-dbg] 放弃：isShowing=false（壁纸没接管桌面）") }
+            return
+        }                                                          // 壁纸没接管桌面，就不擅自接管
+        previewPending = true
+
+        let asset = AVURLAsset(url: src.url, options: ["AVURLAssetHTTPHeaderFieldsKey": src.headers])
+        let item = AVPlayerItem(asset: asset)
+
+        // 预热：把 item 挂到一个播放器上，流才会真的开始拉。
+        // 只创建 item 不挂载，status 会永远停在 .unknown（实测 15 秒纹丝不动），
+        // 后面「等 readyToPlay 才接管桌面」就变成了死等 —— 预览永远不会发生。
+        let warm = AVPlayer()
+        warm.isMuted = true
+        warm.automaticallyWaitsToMinimizeStalling = false
+        warm.replaceCurrentItem(with: item)
+        warm.play()
+        previewWarmPlayer = warm
+
+        previewItemObservation = item.observe(\.status, options: [.new]) { [weak self] obj, _ in
+            if dbg { print("[preview-dbg] item.status=\(obj.status.rawValue) err=\(obj.error?.localizedDescription ?? "-")") }
+            switch obj.status {
+            case .readyToPlay:
+                DispatchQueue.main.async { self?.takeOverDesktop(src, item: item) }
+            case .failed:
+                DispatchQueue.main.async { self?.abortPreview() }
+            default:
+                break
+            }
+        }
+        // 兜底：远端流一直拉不动（CDN 慢 / 直链过期）就放弃预览。
+        // 放弃 = 桌面保持原样，等下载处理完直接上正式壁纸 —— 总比留一块黑屏强。
+        // 这条超时只是保险：正常情况下，预览还没就绪时下载就已经做完，
+        // 那条路会把「等着的第一帧」直接取消掉（不会让远端流半路接管桌面）。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 90) { [weak self] in
+            guard let self, self.previewPending else { return }
+            self.abortPreview()
+        }
+    }
+
+    /// 预览准备好了，正式接管桌面
+    private func takeOverDesktop(_ src: PreviewSource, item: AVPlayerItem) {
+        guard previewPending else { return }
+        previewPending = false
+        previewItemObservation?.invalidate()
+        previewItemObservation = nil
+
+        // 交棒：把 item 从预热播放器上摘下来，交给正式播放器。
+        // 摘下来不会丢状态（实测仍是 readyToPlay），正式播放器拿到就能立刻开播，
+        // 不用重新拉一遍流 —— 这是「秒播放」不卡顿的关键。
+        previewWarmPlayer?.pause()
+        previewWarmPlayer?.replaceCurrentItem(with: nil)
+        previewWarmPlayer = nil
+
+        previewBackupIndex = index
+        previewSource = src
+        preparedPreviewItem = item
+        previewOwnsDesktop = true
+        // item 已经 readyToPlay，这时读 duration 是本地值，不会卡主线程。
+        // 记下来是为了等下载完换成正式壁纸时能从同一个相对位置接着播。
+        let d = CMTimeGetSeconds(item.duration)
+        previewDuration = d.isFinite && d > 0.5 ? d : 0
+        rebuild()
+        updateStatusItem()
+    }
+
+    /// 预览拉不起来：收摊，桌面回到原来的画面（还没接管就什么都不用做）
+    private func abortPreview() {
+        let had = previewSource != nil
+        previewPending = false
+        previewItemObservation?.invalidate()
+        previewItemObservation = nil
+        preparedPreviewItem = nil
+        // 预热播放器还在拉流，放掉它别浪费带宽。
+        previewWarmPlayer?.pause()
+        previewWarmPlayer?.replaceCurrentItem(with: nil)
+        previewWarmPlayer = nil
+        guard had else { return }
+        endPreview(finalVideo: nil)
+    }
+
+    /// 预览收摊。给了 finalVideo 就直接换成那张（秒播放的正常结局）。
+    /// - Parameter restoreIndex: 结束时要不要把 index 退回预览前那张。
+    ///   正式接管后由外部指定换成哪张时传 false，免得来回重建两次。
+    private func endPreview(finalVideo: URL?, restoreIndex: Bool = true) {
+        let hadPreview = previewSource != nil
+        let backup = previewBackupIndex
+        previewSource = nil
+        previewBackupIndex = nil
+        previewPending = false
+        preparedPreviewItem = nil
+        previewItemObservation?.invalidate()
+        previewItemObservation = nil
+        previewDuration = 0
+        // 预热播放器是所有收摊路径的最终出口，这里统一放掉它。
+        // 漏掉的后果：一个还在拉流的播放器挂在后台，白烧流量。
+        previewWarmPlayer?.pause()
+        previewWarmPlayer?.replaceCurrentItem(with: nil)
+        previewWarmPlayer = nil
+        // 预览的桌面归属在这里统一清掉。散在各个调用点手动置 false 早晚会漏一处
+        // （漏了的后果：预览早就收摊了，导入完成却还把正式壁纸顶上去，抢用户的桌面）。
+        previewOwnsDesktop = false
+        guard hadPreview, restoreIndex else { return }
+        if let finalVideo,
+           let i = videos.firstIndex(where: { $0.lastPathComponent == finalVideo.lastPathComponent }) {
+            index = i
+        } else if let backup, backup < videos.count {
+            index = backup
+        }
+        if isShowing { rebuild() }
+        updateStatusItem()
+    }
+
+    /// 预览此刻播到哪（占全片的比例，0~1）。
+    /// 换成正式壁纸时用它接着播：预览播的是远端原片，正式壁纸是处理过的成片
+    /// （裁过片头片尾、还加了首尾淡化），两者时长不同，所以只能按比例换算，
+    /// 照搬秒数会跳到不对的地方。
+    private func capturePreviewRatio() -> Double? {
+        guard previewSource != nil, previewDuration > 0.5 else { return nil }
+        guard let p = players.first else { return nil }
+        let now = CMTimeGetSeconds(p.currentTime())
+        guard now.isFinite, now > 0.5 else { return nil }
+        return min(max(now / previewDuration, 0), 0.97)
+    }
+
+    /// 等能播了再 seek 到指定位置。
+    ///
+    /// 注意不能观察传进来的 template item：`AVPlayerLooper` 会把它**复制**一份塞进
+    /// 播放器，真正加载的是那份副本，模板自己的 status 永远停在 `.unknown`。
+    /// 盯着模板等 readyToPlay 会永远等不到 —— 接续播放会静默失效，画面从 0 重来
+    /// （这个坑实测过：收尾后播放头 36.9 → 71.9，就是从片头开始播的）。
+    /// 所以要看 `player.currentItem`，那才是真正在播的那一个。
+    private func seekWhenReady(player: AVPlayer, to time: CMTime, attempt: Int = 0) {
+        if let current = player.currentItem, current.status == .readyToPlay {
+            player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+            return
+        }
+        // 最多等 4 秒（40 × 0.1s）。等不到就算了 —— 从 0 开始播也比为了一个
+        // seek 把画面卡住强。
+        guard attempt < 40 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self, weak player] in
+            guard let self, let player else { return }
+            self.seekWhenReady(player: player, to: time, attempt: attempt + 1)
+        }
+    }
+
+    /// 把刚处理好的正式壁纸换上桌面
+    /// - Parameter startRatio: 从全片的哪个比例开始播（0~1）。
+    ///   用来接上预览的进度 —— 画面不该倒回片头重来，用户看的是同一个视频。
+    private func applyFinalWallpaper(_ url: URL, startRatio: Double? = nil) {
+        if let i = videos.firstIndex(where: { $0.lastPathComponent == url.lastPathComponent }) {
+            index = i
+        }
+        pendingStartRatio = startRatio
+        if isShowing { rebuild() }
+        updateStatusItem()
+    }
+
+    /// 远端流拉不动了（CDN 慢 / 直链过期）：收摊，桌面回到原来的画面
+    private func previewFailed() {
+        guard previewSource != nil else { return }
+        endPreview(finalVideo: nil)
+    }
+
+    /// 用户自己动了壁纸（换壁纸 / 关掉壁纸）：预览连同「正在等第一帧」一起作废
+    private func cancelPendingPreview() {
+        previewPending = false
+        previewItemObservation?.invalidate()
+        previewItemObservation = nil
+        preparedPreviewItem = nil
+        previewWarmPlayer?.pause()
+        previewWarmPlayer?.replaceCurrentItem(with: nil)
+        previewWarmPlayer = nil
     }
 
     @objc private func screenChanged() {
@@ -1163,15 +1477,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let s = sizeCache[url] { return s }
         if !sizeLoading.contains(url) {
             sizeLoading.insert(url)
-            loadSize(of: url)
+            // 请求头在主线程取好再交给后台线程：后台线程不该再去碰预览状态
+            loadSize(of: url, headers: headers(for: url))
         }
         return .zero
     }
 
     /// 后台读尺寸写缓存；只有「竖屏判定会变」时才补一次 rebuild，避免来回重建
-    private func loadSize(of url: URL) {
+    private func loadSize(of url: URL, headers extra: [String: String]) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let asset = AVURLAsset(url: url)
+            let asset: AVURLAsset
+            if extra.isEmpty {
+                asset = AVURLAsset(url: url)
+            } else {
+                // 远端直链：没请求头就读不到轨道（CDN 403），尺寸会一直是 0，
+                // 竖屏素材就会被当成横屏铺满裁掉。
+                asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": extra])
+            }
             var size = CGSize.zero
             if let track = asset.tracks(withMediaType: .video).first {
                 let s = track.naturalSize.applying(track.preferredTransform)
@@ -1182,7 +1504,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.sizeLoading.remove(url)
                 self.sizeCache[url] = size
                 let portrait = size.height > 0 && (size.width / size.height) < 0.98
-                if portrait, self.currentVideo == url, self.isShowing {
+                if portrait, self.displaySource?.url == url, self.isShowing {
                     self.rebuild()
                 }
             }
@@ -1195,8 +1517,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func rebuildBody() {
         let wasPaused = isPaused
+        // 接续播放：换正式壁纸时从预览的进度接着播。
+        // 这个值只能用一次，用完就清 —— 不然下次无关的重建会被它带偏。
+        let startRatio = pendingStartRatio
+        pendingStartRatio = nil
         teardown()
-        guard isShowing, let url = currentVideo else { return }
+        guard isShowing, let src = displaySource else { return }
+        let url = src.url
         // 网页 / 流媒体壁纸：每屏一个 WKWebView，不走 AVPlayer 那套
         if url.scheme == WebStreams.scheme {
             rebuildWebBody(wasPaused: wasPaused)
@@ -1217,9 +1544,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 压到屏幕像素，实测在这条解码链路上不生效（交付尺寸仍是源尺寸），已撤掉。
         // 用户设了「只循环某一段」时用带 timeRange 的构造器；没设就走默认构造器，
         // 行为和老版本完全一致。
-        let item = AVPlayerItem(url: url)
+        let item: AVPlayerItem
+        if let prepared = preparedPreviewItem, previewSource?.url == url {
+            // 已经 readyToPlay 的那一个：直接复用，不再发一次请求（省一次 CDN 往返）
+            item = prepared
+            preparedPreviewItem = nil
+            previewItemObservation = item.observe(\.status, options: [.new]) { [weak self] obj, _ in
+                guard obj.status == .failed else { return }
+                DispatchQueue.main.async { self?.previewFailed() }
+            }
+        } else if src.headers.isEmpty {
+            item = AVPlayerItem(url: url)
+        } else {
+            // 远端直链（B 站 / YouTube 的 CDN）：必须带 Referer 和浏览器 UA，缺一个就 403。
+            // 本地文件不加头 —— 凭空给 file:// 加请求头没有意义。
+            let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": src.headers])
+            item = AVPlayerItem(asset: asset)
+            // 远端流可能拉不动（CDN 慢、直链过期）：item 失败就把预览收掉，
+            // 桌面回到原来的画面，别留一块黑屏在那儿干等。
+            previewItemObservation = item.observe(\.status, options: [.new]) { [weak self] obj, _ in
+                guard obj.status == .failed else { return }
+                DispatchQueue.main.async { self?.previewFailed() }
+            }
+        }
         let looper: AVPlayerLooper
-        if Tuning.loopStart > 0 || Tuning.loopLength > 0,
+        // 只有本地文件才按「循环某一段」处理：远端直链读时长会同步走网络，
+        // 在主线程上干这件事会卡住整个界面。
+        if url.isFileURL, Tuning.loopStart > 0 || Tuning.loopLength > 0,
            let range = Tuning.loopRange(total: duration(of: url)) {
             looper = AVPlayerLooper(player: player, templateItem: item, timeRange: range)
         } else {
@@ -1288,6 +1639,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // play() 会把 rate 重置成 1，自定义倍速必须放在它后面；切壁纸 / 换屏幕重建时也走这里
         player.rate = Float(Tuning.speed)
 
+        // 秒播放接续：从预览的进度接着播正式壁纸。
+        // item 还没 readyToPlay 时 seek 是无效的（会被丢掉），所以等它 ready 再 seek。
+        if let ratio = startRatio {
+            let total = duration(of: url)
+            if total > 0.5 {
+                let target = CMTime(seconds: total * ratio, preferredTimescale: 600)
+                seekWhenReady(player: player, to: target)
+            }
+        }
+
         // 挂上取证探针：记主线程卡顿和解码停顿，一分钟落一行日志
         if let p = firstPlan {
             FrameHealth.shared.bind(player: player, source: vsize, plan: p)
@@ -1295,7 +1656,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 竖屏才需要补边：取一帧做一次模糊，之后播放期间零成本
         if let plan = portraitPlan {
-            BackdropBlur.make(from: url, radius: plan.backdropRadius) { [weak self] img in
+            BackdropBlur.make(from: url, radius: plan.backdropRadius, headers: src.headers) { [weak self] img in
                 guard let self, let img, self.currentVideo == url else { return }
                 for w in self.windows {
                     (w.contentView?.subviews.first as? WallpaperView)?.applyBackdrop(img)
@@ -1430,6 +1791,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 换循环区间：窗口、playerLayer 原地不动，只把每个 player 上的循环器换掉。
     /// 画面连续不断流，代价只是循环从头开始 —— 拖滑杆本来就是重设区间的语义。
     private func relaunchLoopers() {
+        // 预览播的是远端直链，换循环区间会把它换回本地那张；预览期间不插手
+        guard previewSource == nil else { return }
         guard let url = currentVideo else { return }
         let range = Tuning.loopStart > 0 || Tuning.loopLength > 0
             ? Tuning.loopRange(total: duration(of: url)) : nil
@@ -1912,6 +2275,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func selectWallpaper(index i: Int, via: String = "menu") {
         guard i >= 0, i < videos.count else { return }
+        // 预览期间用户自己换了壁纸：预览收摊，别跟用户抢桌面
+        if previewSource != nil || previewPending {
+            cancelPendingPreview()
+            endPreview(finalVideo: nil)
+        }
         let switched = i != index
         // 切完不收起面板：频繁对比不同壁纸时，不用每次都回去点一遍图标
         if i == index {
@@ -1944,6 +2312,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 只在壁纸已经接管桌面时切：用户把壁纸关了，轮换不该擅自把桌面换掉。
     /// 库里只有一张时直接跳过，免得白重建一次播放器。
     private func rotateWallpaper(source: String) {
+        // 预览期间不轮换：桌面正播着刚贴进来的那条，换走了用户会以为没生效
+        guard previewSource == nil else { return }
         guard isShowing, videos.count > 1 else { return }
         // 「换哪张」交给纯函数，跟自测跑的是同一份逻辑
         guard let next = Rotation.nextIndex(current: index, count: videos.count),
@@ -2233,6 +2603,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             showLibrary()
             libraryWC?.setBusy(true, progress: 0, text: "正在解析链接…")
         }
+        // 贴链接后的反馈只放在壁纸库 / 菜单面板里，桌面上不放任何浮层
+        // （用户 2026-12-05 明确要求：桌面上不要常驻 UI）。
+
+        // 秒播快车道：B 站走官方接口，实测 0.3 秒拿到低清完整 mp4、1.1 秒出第一帧，
+        // 比 yt-dlp 解析（8~9 秒）快一个数量级。
+        // yt-dlp 那条老路照旧跑 —— 正式壁纸要高清、要覆盖所有站点，
+        // 两条路并行，谁先能播谁先上桌面（beginPreview 内部会挡住重复接管）。
+        if BilibiliFastPreview.isBilibiliLink(link) {
+            BilibiliFastPreview.resolve(link: link) { [weak self] src in
+                guard let self, let src else { return }
+                DispatchQueue.main.async { self.beginPreview(src) }
+            }
+        }
 
         let dl = Downloader(tool: tool)
         dl.onStage = { [weak self] s in
@@ -2251,6 +2634,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 self.libraryWC?.setBusy(true, progress: p, text: text)
             }
+            // 秒播放：下载进度同步给右下角浮层。
+            // 进度值不管有没有预览都要记：预览可能在下载到一半时才接管桌面
+            self.previewProgress = p
+            // 菜单栏那颗果冻当进度条用：从下往上填，填满就该好了。
+            // 只填到 92% —— 后面还有一段转码，填满变橙会让人以为已经完事。
+            MenuBarSway.shared.setProgress(min(0.92, p))
+        }
+        // 秒播放：直链解析出来就把桌面接管过去，用户不用干等下载 + 转码
+        dl.onResolved = { [weak self] src in
+            self?.beginPreview(src)
         }
 
         let tmp = FileManager.default.temporaryDirectory
@@ -2269,11 +2662,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             } catch {
                 try? FileManager.default.removeItem(at: tmp)
+                if ProcessInfo.processInfo.environment["VW_PREVIEW_TEST"] != nil {
+                    print("[preview-dbg] 下载失败：\(error.localizedDescription)")
+                }
                 DispatchQueue.main.async {
                     self.isDownloading = false
                     self.updateStatusItem()
                     self.trackImport(origin, ok: false, error: error)
                     if !background { self.libraryWC?.setBusy(false, progress: 0, text: "") }
+                    // 没下成就别让果冻一直卡在半截
+                    MenuBarSway.shared.setProgress(nil)
+                    // 秒播放：下砸了就收摊，桌面回到原来的画面
+                    if self.previewOwnsDesktop || self.previewPending {
+                        self.cancelPendingPreview()
+                        self.endPreview(finalVideo: nil)
+                    }
                     let text = "没下载下来：\(error.localizedDescription)"
                     if background, self.menuPanel?.isShown == true {
                         self.menuPanel?.showImportDone(text, isError: true)
@@ -2363,6 +2766,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.isDownloading = false
                     self.updateStatusItem()
                     if !background { self.libraryWC?.setBusy(false, progress: 0, text: "") }
+                    // 失败时把果冻的进度收掉，恢复成普通的橙色
+                    MenuBarSway.shared.setProgress(nil)
                     self.trackImport(origin, ok: false,
                                      error: NSError(domain: "Transcoder", code: 5,
                                                     userInfo: [NSLocalizedDescriptionKey: msg]))
@@ -2558,6 +2963,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 DispatchQueue.main.async {
                     self.isImporting = false
+                    // 导入收尾：果冻填满 → 回到平时的橙色，表示「加好了」
+                    MenuBarSway.shared.setProgress(nil)
                     // 链接下载来的临时目录，入库后就删掉，别占地方
                     if src.path.contains("/vw-dl-") {
                         try? FileManager.default.removeItem(at: src.deletingLastPathComponent())
@@ -2586,6 +2993,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             self.pushLockScreen()
                         }
                         applied = true
+                    }
+                    // 秒播放收尾：刚才桌面上播的是远端直链，现在换成处理好的正式壁纸。
+                    // 这是唯一一处「新素材主动上桌面」—— 因为桌面本来就是预览占着的，
+                    // 还回去不算替用户做决定。
+                    // 预览还没接管桌面（远端流没拉起来）也走这里：用户贴这条链接
+                    // 就是想看它，那就让正式壁纸顶上去。
+                    if self.previewOwnsDesktop || self.previewPending {
+                        // 顺序有讲究：先取预览播到哪，再收摊。
+                        // endPreview 会把预览状态清掉，那时候就取不到了。
+                        let ratio = self.capturePreviewRatio()
+                        if ProcessInfo.processInfo.environment["VW_PREVIEW_TEST"] != nil {
+                            print("[preview-dbg] 导入完成收尾：owns=\(self.previewOwnsDesktop) pending=\(self.previewPending) ratio=\(ratio.map { String(format: "%.3f", $0) } ?? "nil") out=\(out.lastPathComponent) idx=\(self.index) videos=\(self.videos.count)")
+                        }
+                        self.endPreview(finalVideo: nil, restoreIndex: false)
+                        self.applyFinalWallpaper(out, startRatio: ratio)
+                        if ProcessInfo.processInfo.environment["VW_PREVIEW_TEST"] != nil {
+                            print("[preview-dbg] 收尾后：preview=\(self.previewSource != nil) idx=\(self.index) 播=\(self.currentName)")
+                        }
                     }
                     self.updateStatusItem()
                     self.libraryWC?.reload()
@@ -2619,9 +3044,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.pumpImport()
                 }
             } catch {
+                if ProcessInfo.processInfo.environment["VW_PREVIEW_TEST"] != nil {
+                    print("[preview-dbg] 转码失败：\(error.localizedDescription) | \(String(describing: error))")
+                }
                 DispatchQueue.main.async {
                     self.isImporting = false
                     self.trackImport(origin, ok: false, error: error)
+                    // 处理失败：果冻收掉进度，别卡在半截
+                    MenuBarSway.shared.setProgress(nil)
+                    // 秒播放：处理失败就把预览收掉，桌面回到原来的画面
+                    if self.previewOwnsDesktop || self.previewPending {
+                        self.cancelPendingPreview()
+                        self.endPreview(finalVideo: nil)
+                    }
                     let text = "「\(label)」处理失败：\(error.localizedDescription)"
                     if quiet {
                         self.menuPanel?.showImportDone(text, isError: true)
@@ -2643,6 +3078,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// - Parameter via: 埋点口径，只允许 onboarding / menu / settings
     private func setEnabled(_ on: Bool, via: String = "menu") {
         let changed = isShowing != on
+        // 关掉壁纸时预览一并收掉：用户已经不要桌面动起来了，别等下载完再抢回来
+        if !on, previewSource != nil || previewPending {
+            cancelPendingPreview()
+            endPreview(finalVideo: nil)
+        }
         isShowing = on
         UserDefaults.standard.set(on, forKey: "wallpaperEnabled")
         isPaused = false

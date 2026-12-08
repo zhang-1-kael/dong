@@ -2839,8 +2839,7 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
 
         avatarPill.onHoverChange = { [weak self, weak avatarPill] on in
             guard let self, let p = avatarPill else { return }
-            let tip = p.hasUpdateNotice ? "有新版本 · 点开看详情" : "账号"
-            on ? self.showTip(text: tip, anchor: p) : self.dockTip?.hide()
+            on ? self.showTip(text: "账号", anchor: p) : self.dockTip?.hide()
         }
 
         for p in [enabledPill, lockPill, autoPill, addPill, folderPill, settingsPill] {
@@ -2966,6 +2965,28 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
         shell.addSubview(shield)
         dockShield = shield
         shell.addSubview(bar)
+
+        // 新版本横幅：浮在底栏正上方、贴右侧，一开壁纸库就醒目。有更新才显示。
+        let banner = UpdateBanner()
+        banner.onOpen = { [weak self] in
+            // 点横幅 = 立即更新：直接下载、装好自动重开
+            guard let r = Updater.shared.noticeRelease else { return }
+            switch Updater.shared.state {
+            case .downloading, .ready, .installing:
+                return   // 已经在下载 / 安装，别重复触发
+            default:
+                Updater.shared.download(r)
+                self?.updateBanner?.refresh()
+            }
+        }
+        banner.onClose = { [weak self] in
+            // 叉叉 = 以后再说：三天内不再冒横幅
+            Updater.shared.noticeRelease?.snooze()
+            self?.updateBanner?.refresh()
+        }
+        shell.addSubview(banner)
+        updateBanner = banner
+
         shell.addSubview(linkField)
         shell.addSubview(emptyView)
         shell.addSubview(pill)
@@ -3018,6 +3039,10 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
             pill.topAnchor.constraint(equalTo: shell.topAnchor, constant: 52),
             pill.widthAnchor.constraint(lessThanOrEqualToConstant: 460),
 
+            // 新版本横幅：底栏正上方、贴右侧，与底栏右边对齐
+            banner.trailingAnchor.constraint(equalTo: bar.trailingAnchor),
+            banner.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -10),
+
             overlay.leadingAnchor.constraint(equalTo: shell.leadingAnchor, constant: 10),
             overlay.trailingAnchor.constraint(equalTo: shell.trailingAnchor, constant: -10),
             overlay.topAnchor.constraint(equalTo: shell.topAnchor, constant: 10),
@@ -3041,6 +3066,12 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
             self, selector: #selector(appResignedActive),
             name: NSApplication.didResignActiveNotification, object: nil)
 
+        // 更新状态一变（查到新版本 / 开始下载 / 点了叉叉）：横幅跟着出现或消失
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(updateBannerChanged),
+            name: .dongUpdateChanged, object: nil)
+        updateBanner?.refresh()
+
         reload()
     }
 
@@ -3053,6 +3084,8 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
     private var settingsPill: SettingPill?
     private var avatarPill: AvatarPill?
     private var dockBar: NSView?
+    /// 底栏上方右侧的「新版本」横幅：有更新才出现
+    private var updateBanner: UpdateBanner?
     private var dockShield: NSView?
     private var settingsDarkSwitch: NSSwitch?
     /// 设置里的「极简 / 专业」分段控件 + 下面那行说明
@@ -4397,6 +4430,10 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
     @objc private func appResignedActive() {
         gallery.clearHoverState()
         dockTip?.hide()
+    }
+
+    @objc private func updateBannerChanged() {
+        DispatchQueue.main.async { [weak self] in self?.updateBanner?.refresh() }
     }
 
     /// 磁贴上方浮一块名字气泡（位置照程序坞标签来）

@@ -51,6 +51,69 @@ enum Tuning {
         NotificationCenter.default.post(name: changed, object: nil, userInfo: ["key": key])
     }
 
+    // MARK: - 按壁纸存储
+
+    /// 当前正在调的这张壁纸。由 AppDelegate 在切壁纸时写入，
+    /// 微调面板改值时就落到它名下（而不是全局），各张壁纸互不影响。
+    ///
+    /// 用「文件名 + 大小」做标识而不是路径：素材库改名后仍能对上；
+    /// 也不用全文件哈希，省得每次切壁纸都去读几十 MB。
+    /// 文件名变了（用户重命名）会退回默认值——这是唯一可接受的代价，
+    /// 比「调一张影响全部」好得多。
+    static var currentWallpaperKey: String? {
+        didSet {
+            guard currentWallpaperKey != oldValue else { return }
+            // 换了壁纸：实时层要按新壁纸的值重新应用一次
+            NotificationCenter.default.post(name: changed, object: nil,
+                                            userInfo: ["key": "wallpaperKey"])
+        }
+    }
+
+    /// 给一个壁纸文件算出稳定标识。取不到文件信息时返回 nil（退回全局值）。
+    static func key(for url: URL?) -> String? {
+        guard let url else { return nil }
+        let name = url.lastPathComponent
+        guard !name.isEmpty else { return nil }
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        return "\(name)#\(size)"
+    }
+
+    /// 按「当前壁纸」读：有专属值用专属值，没有就用 fallback（各张独立，不互相串）。
+    private static func readScoped(_ key: String, _ fallback: Double) -> Double {
+        guard let k = currentWallpaperKey else { return read(key, fallback) }
+        migrateLegacyIfNeeded(key)
+        let scoped = prefix + key + "@" + k
+        let ud = UserDefaults.standard
+        if ud.object(forKey: scoped) != nil { return ud.double(forKey: scoped) }
+        return fallback
+    }
+
+    /// 按「当前壁纸」写：只写这张自己的槽，**不动全局**。
+    /// 曾经顺手把全局也更新成这张的值，结果 B 没有专属值、回退读到被 A 改过的全局，
+    /// 又串了一遍（实测抓到的）。全局值只在「迁移老用户旧设置」时读一次。
+    private static func writeScoped(_ key: String, _ value: Double) {
+        guard let k = currentWallpaperKey else {
+            // 还没确定是哪张（理论上不该发生）：退回全局，至少不丢这次改动
+            write(key, value)
+            return
+        }
+        UserDefaults.standard.set(value, forKey: prefix + key + "@" + k)
+        NotificationCenter.default.post(name: changed, object: nil, userInfo: ["key": key])
+    }
+
+    /// 老版本把倍速存成全局单值。升级后第一次按壁纸读时，把那个值迁给「当前这张」，
+    /// 然后清掉全局键——之后各张壁纸各走各的，不会再互相串。
+    private static func migrateLegacyIfNeeded(_ key: String) {
+        guard let k = currentWallpaperKey else { return }
+        let ud = UserDefaults.standard
+        let scoped = prefix + key + "@" + k
+        guard ud.object(forKey: prefix + key) != nil else { return }
+        if ud.object(forKey: scoped) == nil {
+            ud.set(ud.double(forKey: prefix + key), forKey: scoped)
+        }
+        ud.removeObject(forKey: prefix + key)
+    }
+
     private static func clamp(_ v: Double, _ lo: Double, _ hi: Double) -> Double {
         min(hi, max(lo, v))
     }
@@ -59,26 +122,26 @@ enum Tuning {
 
     /// 播放速度 0.5×…2×，默认 1×。AVPlayer 在这个区间内不会变调（桌面播放本来就是静音）
     static var speed: Double {
-        get { clamp(read(Key.speed, 1), 0.5, 2) }
-        set { write(Key.speed, clamp(newValue, 0.5, 2)) }
+        get { clamp(readScoped(Key.speed, 1), 0.5, 2) }
+        set { writeScoped(Key.speed, clamp(newValue, 0.5, 2)) }
     }
 
     /// 只循环视频里的哪一段：起点（秒），默认 0
     static var loopStart: Double {
-        get { max(0, read(Key.loopStart, 0)) }
-        set { write(Key.loopStart, max(0, newValue)) }
+        get { max(0, readScoped(Key.loopStart, 0)) }
+        set { writeScoped(Key.loopStart, max(0, newValue)) }
     }
 
     /// 循环片段长度（秒），0 = 从起点一直循环到片尾
     static var loopLength: Double {
-        get { max(0, read(Key.loopLength, 0)) }
-        set { write(Key.loopLength, max(0, newValue)) }
+        get { max(0, readScoped(Key.loopLength, 0)) }
+        set { writeScoped(Key.loopLength, max(0, newValue)) }
     }
 
     /// 明暗 −1…1，0 = 不动画面。用一层白/黑半透明叠层实现，零逐帧成本
     static var brightness: Double {
-        get { clamp(read(Key.brightness, 0), -1, 1) }
-        set { write(Key.brightness, clamp(newValue, -1, 1)) }
+        get { clamp(readScoped(Key.brightness, 0), -1, 1) }
+        set { writeScoped(Key.brightness, clamp(newValue, -1, 1)) }
     }
 
     /// 交给 `AVPlayerLooper` 的循环区间；整段循环时返回 nil（用默认构造器，行为跟以前完全一样）
@@ -100,11 +163,17 @@ enum Tuning {
         set { write(Key.outputFPS, Double(newValue)) }
     }
 
-    /// 首尾交叉淡化秒数，0 = 关闭（默认）。能自然无缝循环的素材就该直接循环，
-    /// 交叉溶解会把"一直在动"变成"每圈溶一次"；只有播放时每帧内容都不同、
-    /// 接缝必然跳变的素材才值得开溶解遮一下。
+    /// 首尾交叉淡化秒数，0 = 关闭。默认 0.4 秒。
+    ///
+    /// 默认值的来历：按「过渡带补帧数 / 输出总帧数」这个比例来定。实测同一段
+    /// 6.28 秒素材（377 帧，60fps）：
+    ///   - 0（关闭）：398 帧，补 21，占比 5.3%
+    ///   - 0.4     ：401 帧，补 24，占比 6.0%   ← 取这个
+    ///   - 0.8（上限）：425 帧，补 48，占比 11.3%
+    /// 0.8 的过渡带是 0.4 的两倍多，会把画面持续运动的壁纸吃出"每圈溶一次"的重影；
+    /// 0.4 以内肉眼看不出过渡痕迹。改这个值之前请先跑上面三组对照。
     static var fadeSeconds: Double {
-        get { clamp(read(Key.fade, 0), 0, 0.8) }
+        get { clamp(read(Key.fade, 0.4), 0, 0.8) }
         set { write(Key.fade, clamp(newValue, 0, 0.8)) }
     }
 

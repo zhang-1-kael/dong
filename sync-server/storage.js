@@ -146,6 +146,63 @@ function gwUpload(uid, aid, req) {
   });
 }
 
+// ── 分片上传的零件 ──────────────────────────────────────────
+//
+// 为什么要有分片：平台公网入口对**单个请求体**有 ~16MB 硬限（20MB 起 413），
+// 而壁纸动辄 60MB。以前客户端只能整份 PUT，超了必撞 413，只能把大文件直接跳过。
+// 现在切成 8MB 一片送进来，服务端自己拼成整文件再入库 / 推网关。
+
+/** 单片上限（防呆：某一片离谱地大说明客户端有问题） */
+const CHUNK_MAX = 64 * 1024 * 1024;
+
+/** 算整个文件的 sha256（分片拼完之后用） */
+async function sha256File(file) {
+  const hash = crypto.createHash("sha256");
+  await new Promise((resolve, reject) => {
+    const s = fs.createReadStream(file);
+    s.on("data", (c) => hash.update(c));
+    s.on("end", resolve);
+    s.on("error", reject);
+  });
+  return hash.digest("hex");
+}
+
+/** 把磁盘上拼好的整份文件推给网关（不是从入站请求管道，而是从文件流） */
+function gwUploadFile(uid, aid, file, size) {
+  return new Promise((resolve, reject) => {
+    const u = gwURL("/api/sync-storage/upload", { userId: uid, assetId: aid });
+    const lib = u.protocol === "http:" ? http : https;
+    const hash = crypto.createHash("sha256");
+
+    const out = lib.request(
+      { method: "PUT", hostname: u.hostname, port: u.port, path: u.pathname + u.search,
+        headers: gwHeaders({ "content-type": "application/octet-stream",
+                             "content-length": size }), timeout: 600_000 },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          let body = {};
+          try { body = JSON.parse(text || "{}"); } catch { body = {}; }
+          if (res.statusCode !== 200 || !body.key) {
+            reject(new Error(`gateway upload ${res.statusCode} ${text.slice(0, 160)}`));
+            return;
+          }
+          resolve({ key: body.key, bytes: size, sha256: hash.digest("hex") });
+        });
+      }
+    );
+    out.on("timeout", () => out.destroy(new Error("gateway upload timeout")));
+    out.on("error", reject);
+
+    const src = fs.createReadStream(file);
+    src.on("data", (c) => hash.update(c));
+    src.on("error", reject);
+    src.pipe(out);
+  });
+}
+
 // ── 对外接口 ────────────────────────────────────────────────
 
 /** 存一个文件，返回 {bytes, sha256}。gateway 模式下同时把 assetId→key 记进 assets.json */
@@ -190,6 +247,68 @@ async function put(uid, aid, req) {
     await gwJSON("DELETE", "/api/sync-storage/object", { key: oldKey });
   }
   return { bytes: r.bytes, sha256: r.sha256 };
+}
+
+/**
+ * 分片上传：把第 `part` 片（0 起）追加到 `assets/<id>.part`。
+ *
+ * 只有最后一片到达才算数：disk 模式原地改名，gateway 模式把拼好的整文件推给网关。
+ * 返回 `{done:false, bytes}`（还没完）或 `{done:true, bytes, sha256}`（已入库）。
+ *
+ * 断点续传**不做**：第 0 片先删掉旧残片，重传就从零开始。壁纸是几 MB 到几十 MB 的
+ * 小文件，重传比维护一套 offset 协议划算得多，也不容易出错。
+ */
+async function putPart(uid, aid, req, part, total) {
+  const dir = path.join(userDir(uid), "assets");
+  await fsp.mkdir(dir, { recursive: true });
+  const partFile = path.join(dir, aid + ".part");
+
+  if (part === 0) await fsp.rm(partFile, { force: true });
+
+  await new Promise((resolve, reject) => {
+    const out = fs.createWriteStream(partFile, { flags: "a" });
+    let bytes = 0;
+    req.on("data", (c) => {
+      bytes += c.length;
+      if (bytes > CHUNK_MAX) {
+        req.destroy();
+        out.destroy(new Error("chunk too large"));
+        return;
+      }
+    });
+    req.pipe(out);
+    out.on("finish", resolve);
+    out.on("error", reject);
+    req.on("error", reject);
+  });
+
+  const st = await fsp.stat(partFile);
+  if (st.size > MAX_ASSET) {
+    await fsp.rm(partFile, { force: true });
+    throw new Error("too large");
+  }
+  if (part + 1 < total) return { done: false, bytes: st.size };
+
+  const sha = await sha256File(partFile);
+
+  if (MODE !== "gateway") {
+    const file = assetFile(uid, aid);
+    await fsp.mkdir(path.dirname(file), { recursive: true });
+    await fsp.rename(partFile, file);
+    return { done: true, bytes: st.size, sha256: sha };
+  }
+
+  if (!GW_TOKEN) throw new Error("SYNC_INTERNAL_TOKEN 没配置，gateway 模式不可用");
+  const map = await readMap(uid);
+  const oldKey = map[aid];
+  const r = await gwUploadFile(uid, aid, partFile, st.size);
+  map[aid] = r.key;
+  await writeMap(uid, map);
+  if (oldKey && oldKey !== r.key) {
+    await gwJSON("DELETE", "/api/sync-storage/object", { key: oldKey });
+  }
+  await fsp.rm(partFile, { force: true });
+  return { done: true, bytes: st.size, sha256: sha };
 }
 
 /** 取下载地址：disk 返回本地文件路径，gateway 返回签名直链 */
@@ -346,7 +465,7 @@ function fetchURL(url) {
 }
 
 module.exports = {
-  init, put, locate, del, usedBytes, selfCheck,
+  init, put, putPart, locate, del, usedBytes, selfCheck,
   mode, configured, downloadMode: () => GW_DOWNLOAD,
   gwJSON, gwPutBuffer, fetchURL, repairIndex,
 };

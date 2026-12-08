@@ -504,12 +504,52 @@ enum AccountAPI {
     /// 上传进度回调：(已发送字节, 总字节)
     typealias UploadProgress = (Int64, Int64) -> Void
 
+    /// 单片大小：8MB。
+    ///
+    /// 平台公网入口对**单个请求体**有 ~16MB 硬限（20MB 起 413，实测 18MB 也会被拒），
+    /// 所以超过这个尺寸的文件一律切片送：8MB 留足余量，60MB 的壁纸也就 8 片。
+    static let uploadChunkSize: Int64 = 8 * 1024 * 1024
+
+    /// 服务端到底支不支持分片？探一次 `/healthz` 的 `chunked` 标记。
+    ///
+    /// 为什么要探：分片协议是**双端一起改**的。新客户端把分片打给旧服务端，旧服务端
+    /// 会把每一片都当成「一整份文件」写成同一个资产 —— 一圈 200 之后云端只剩最后一片，
+    /// 静默损坏，比直接报错恶劣得多。所以只探到 true 才切；探不到一律按老规矩来。
+    /// 只缓存「支持」，不缓存「不支持」：一次网络抖动不该让整个会话都放弃分片。
+    private static var chunkedProbePassed = false
+
+    static func supportsChunkedUpload() -> Bool {
+        if chunkedProbePassed { return true }
+        var req = URLRequest(url: SyncConfig.url("/healthz"))
+        req.timeoutInterval = 8
+        var ok = false
+        let sem = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            // 网关不健康时是 503，但 body 照样有特征值，所以不看状态码只看字段
+            if let data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               obj["chunked"] as? Bool == true { ok = true }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 10)
+        if ok { chunkedProbePassed = true }
+        return ok
+    }
+
     static func upload(token: String, id: String, file: URL,
                        cancel: CancelToken? = nil,
                        onProgress: UploadProgress? = nil) -> Result<String, AccountError> {
         if cancel?.isCancelled == true { return .failure(.cancelled) }
         guard let size = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.size] as? Int64 else {
             return .failure(.network("读不到文件"))
+        }
+        if size > uploadChunkSize {
+            // 探不到分片能力就别硬送：整份 PUT 必撞 413，分片又会被旧服务端写坏
+            guard supportsChunkedUpload() else {
+                return .failure(.network("服务端还不支持分片上传，这张先留在本地"))
+            }
+            return uploadChunked(token: token, id: id, file: file, size: size,
+                                 cancel: cancel, onProgress: onProgress)
         }
         var req = request("/api/sync/asset/\(id)", method: "PUT", token: token,
                           headers: ["content-type": "application/octet-stream",
@@ -543,6 +583,73 @@ enum AccountAPI {
             return .failure(.http(code, (json(data)["error"] as? String) ?? "上传失败"))
         }
         return .success((json(data)["sha256"] as? String) ?? "")
+    }
+
+    /// 分片上传：一片一片 PUT，服务端按 `x-chunk-index` 追加，最后一片到达才入库。
+    ///
+    /// 进度按「已完成的片 + 当前片已发字节」折算成整体百分比，界面上看到的是一条
+    /// 连续的进度条，不会每片归零一次。
+    private static func uploadChunked(token: String, id: String, file: URL, size: Int64,
+                                      cancel: CancelToken?,
+                                      onProgress: UploadProgress?) -> Result<String, AccountError> {
+        guard let fh = try? FileHandle(forReadingFrom: file) else {
+            return .failure(.network("读不到文件"))
+        }
+        defer { try? fh.close() }
+
+        let total = Int((size + uploadChunkSize - 1) / uploadChunkSize)
+        var offset: Int64 = 0
+        var lastSHA = ""
+
+        for index in 0..<total {
+            if cancel?.isCancelled == true { return .failure(.cancelled) }
+
+            let want = Int(min(uploadChunkSize, size - offset))
+            guard let data = try? fh.read(upToCount: want), data.count == want else {
+                return .failure(.network("读文件失败（第 \(index + 1)/\(total) 片）"))
+            }
+
+            var req = request("/api/sync/asset/\(id)", method: "PUT", token: token,
+                              headers: [
+                                "content-type": "application/octet-stream",
+                                "x-content-length": String(data.count),
+                                "x-total-bytes": String(size),
+                                "x-chunk-index": String(index),
+                                "x-chunk-total": String(total),
+                              ])
+            req.timeoutInterval = 600
+
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 60
+            cfg.timeoutIntervalForResource = 600
+            let base = offset
+            let sink = UploadSink(expected: Int64(data.count), cancel: cancel,
+                                  onProgress: { sent, _ in onProgress?(base + sent, size) })
+            let session = URLSession(configuration: cfg, delegate: sink, delegateQueue: nil)
+            let task = session.uploadTask(with: req, from: data)
+            sink.bind(task)
+            task.resume()
+
+            if !sink.wait() {
+                session.invalidateAndCancel()
+                if sink.wasCancelled { return .failure(.cancelled) }
+                return .failure(.network("第 \(index + 1)/\(total) 片上传超时"))
+            }
+            session.finishTasksAndInvalidate()
+
+            if let err = sink.error {
+                return .failure(.network(err.localizedDescription))
+            }
+            // 非最后一片回 202，最后一片回 200 —— 都算成功
+            guard (200..<300).contains(sink.status) else {
+                let msg = (json(sink.payload)["error"] as? String) ?? "上传失败"
+                return .failure(.http(sink.status, "第 \(index + 1)/\(total) 片：\(msg)"))
+            }
+            if let sha = json(sink.payload)["sha256"] as? String { lastSHA = sha }
+            offset += Int64(data.count)
+            onProgress?(offset, size)
+        }
+        return .success(lastSHA)
     }
 
     static func download(token: String, id: String, to: URL,

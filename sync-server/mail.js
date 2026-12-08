@@ -1,8 +1,9 @@
 "use strict";
 // 发信通道。零依赖：只用 Node 自带的 fetch（Node 18+）。
 //
-// 三种模式，靠环境变量切，代码不用改：
+// 四种模式，靠环境变量切，代码不用改：
 //   MAIL_PROVIDER=console   不真发，验证码打在服务端日志里（本地联调 / 未配置时）
+//   MAIL_PROVIDER=smtp      普通邮箱 SMTP（QQ / 163 / Gmail），**不需要自己的域名**
 //   MAIL_PROVIDER=resend    Resend  HTTP API（最省事，需要已验证的发信域名）
 //   MAIL_PROVIDER=aliyun    阿里云邮件推送 DirectMail（国内送达率好，需要发信域名 + 密钥）
 //
@@ -10,6 +11,7 @@
 // 但域名真实性检查（emailcheck.js）照常生效——这一步不需要任何凭据。
 
 const crypto = require("node:crypto");
+const smtp = require("./smtp");
 
 const PROVIDER = String(process.env.MAIL_PROVIDER || "").trim().toLowerCase();
 const FROM = String(process.env.MAIL_FROM || "").trim();
@@ -22,8 +24,18 @@ const ALI_KEY_SECRET = String(process.env.MAIL_ALIYUN_KEY_SECRET || "").trim();
 const ALI_REGION = String(process.env.MAIL_ALIYUN_REGION || "cn-hangzhou").trim();
 const ALI_TEMPLATE = String(process.env.MAIL_ALIYUN_TEMPLATE || "").trim();
 
+const SMTP_HOST = String(process.env.MAIL_SMTP_HOST || "").trim();
+const SMTP_PORT = Number(process.env.MAIL_SMTP_PORT || 465);
+const SMTP_USER = String(process.env.MAIL_SMTP_USER || "").trim();
+const SMTP_PASS = String(process.env.MAIL_SMTP_PASS || "").trim();
+/// 发信地址没单独设时，直接用登录邮箱——QQ/163 的 From 必须等于登录账号
+const SMTP_FROM = FROM || SMTP_USER;
+
 function providerName() {
   if (PROVIDER === "console") return "console";
+  if (PROVIDER === "smtp") {
+    return SMTP_HOST && SMTP_USER && SMTP_PASS && SMTP_FROM ? "smtp" : "off";
+  }
   if (PROVIDER === "resend") return RESEND_KEY && FROM ? "resend" : "off";
   if (PROVIDER === "aliyun") {
     return ALI_KEY_ID && ALI_KEY_SECRET && FROM && ALI_TEMPLATE ? "aliyun" : "off";
@@ -103,6 +115,21 @@ async function sendViaResend(to, subject, html) {
   return text;
 }
 
+/// 普通邮箱 SMTP（QQ / 163 / Gmail）。发件人就是登录邮箱本身。
+async function sendViaSMTP({ to, subject, html }) {
+  await smtp.sendMail({
+    host: SMTP_HOST,
+    port: SMTP_PORT,
+    user: SMTP_USER,
+    pass: SMTP_PASS,
+    from: SMTP_FROM,
+    fromName: FROM_NAME,
+    to,
+    subject,
+    html,
+  });
+}
+
 function codeMail(code, purpose) {
   const why = purpose === "reset" ? "重设密码" : "注册";
   const subject = `Dòng 验证码：${code}`;
@@ -126,6 +153,7 @@ async function send(to, subject, html) {
   if (p === "off") return { ok: false, error: "邮箱验证暂未开通" };
   try {
     if (p === "resend") await sendViaResend(to, subject, html);
+    else if (p === "smtp") await sendViaSMTP({ to, subject, html });
     else await sendViaAliyun(to, subject, html);
     console.log(`[mail] 已发送 → ${to}｜${subject}`);
     return { ok: true };

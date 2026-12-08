@@ -113,6 +113,18 @@ enum SyncEngine {
         var bytesTotal: Int64 = 0
     }
 
+    /// 单文件上限：跟服务端 `MAX_ASSET` 对齐（512MB）。
+    ///
+    /// 这里**不再是「网关能收多大」**。以前卡 20MB 是因为平台公网入口对单个请求体有
+    /// ~16MB 硬限，整份 PUT 必撞 413；现在 `AccountAPI.upload` 超过 8MB 就自动切片，
+    /// 单片远低于那个限，所以 60MB 的壁纸也能正常同步了。
+    /// 留这个数只是为了拦住「明显不该传」的东西，别把配额当硬盘用。
+    static let maxSingleUpload: Int64 = 512 * 1024 * 1024
+
+    /// 服务端不支持分片时的老口径：整份 PUT 必然撞平台网关的 ~16MB 硬限，
+    /// 超过这个尺寸干脆别送（否则每轮都 413 + 超时重试，把整轮同步拖死）。
+    static let legacySingleUpload: Int64 = 16 * 1024 * 1024
+
     struct Report {
         var uploaded = 0
         var downloaded = 0
@@ -379,12 +391,14 @@ enum SyncEngine {
     // MARK: 合并
 
     /// 纯函数：只决定该做什么，不动磁盘、不发网络。方便单独测。
-    static func plan(local: [LocalItem], remote: RemoteManifest, state: SyncState)
-        -> (actions: [Action], merged: [RemoteItem], order: [String]) {
+    static func plan(local: [LocalItem], remote: RemoteManifest, state: SyncState,
+                     maxBytes: Int64 = maxSingleUpload)
+        -> (actions: [Action], merged: [RemoteItem], order: [String], skipped: [LocalItem]) {
         let byId = Dictionary(uniqueKeysWithValues: local.map { ($0.id, $0) })
         var merged: [RemoteItem] = []
         var actions: [Action] = []
         var handled = Set<String>()
+        var skipped: [LocalItem] = []
 
         // 1) 云端已有的
         for r in remote.items {
@@ -431,8 +445,14 @@ enum SyncEngine {
                     merged.append(r)
                 }
             } else if l.updatedAt >= r.updatedAt {
-                merged.append(toRemote(l))
-                actions.append(.upload(l))
+                if l.bytes >= maxBytes {
+                    // 本地这份太大传不上去：保留云端旧版，别把清单改成本地这份
+                    skipped.append(l)
+                    merged.append(r)
+                } else {
+                    merged.append(toRemote(l))
+                    actions.append(.upload(l))
+                }
             } else {
                 // 云端内容更新：下载成功后才清旧名，避免下载失败时本地一份也不剩
                 let replaceName: String? = (l.kind != "web" && l.file != nil) ? nameOf(l) : nil
@@ -455,6 +475,10 @@ enum SyncEngine {
                 tomb.updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
                 merged.append(tomb)
                 actions.append(l.kind == "web" ? .removeWebStream(streamId(l.id)) : .deleteLocalFile(nameOf(l)))
+            } else if l.bytes >= maxBytes {
+                // 超大文件：不写进清单（否则别的设备会来下载一个不存在的资产），
+                // 也不发请求，直接记一笔跳过
+                skipped.append(l)
             } else {
                 merged.append(toRemote(l))
                 actions.append(.upload(l))
@@ -464,7 +488,8 @@ enum SyncEngine {
         // 3) 顺序：云端改过就用云端的，否则把本地顺序推上去
         let localOrder = local.map { $0.id }
         let order = remote.rev > state.rev && !remote.order.isEmpty ? remote.order : localOrder
-        return (actions, merged, order)
+        let skippedIds = Set(skipped.map { $0.id })
+        return (actions, merged, order.filter { !skippedIds.contains($0) }, skipped)
     }
 
     private static func nameOf(_ l: LocalItem) -> String {
@@ -527,7 +552,20 @@ enum SyncEngine {
             }
         }
 
-        let (actions, merged, order) = plan(local: local, remote: remote, state: state)
+        // 分片能力要先探：探到才敢切，探不到就得退回「整份上传」的老尺寸限制
+        let chunkOK = AccountAPI.supportsChunkedUpload()
+        let cap = chunkOK ? maxSingleUpload : legacySingleUpload
+        if !chunkOK {
+            log(support, "服务端没报分片能力，按整份上传处理（单张上限 \(cap / (1024 * 1024))MB）")
+        }
+
+        let (actions, merged, order, oversized) = plan(local: local, remote: remote, state: state,
+                                                      maxBytes: cap)
+        if !oversized.isEmpty {
+            let limitMB = cap / (1024 * 1024)
+            log(support, "跳过 \(oversized.count) 张超大文件（≥\(limitMB)MB，暂不上传）")
+            report.skipped = oversized.count
+        }
 
         // 上传失败要重试一次：清单里先不写它，免得下次以为已同步
         var failedIds = Set<String>()

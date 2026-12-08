@@ -975,8 +975,28 @@ final class Transcoder {
         }
 
         onStage?("优化中（\(size.w)×\(size.h)，\(fps) fps，去跳帧 + 首尾淡化）…")
-        try transcode(input: source, output: dest, info: info, size: size,
-                      start: head, end: tail, watermark: lastWatermark)
+        // 先写到临时文件，成功后再移进库里。
+        // 直接写 dest 的话，转码过程中库里躺着一个半成品（几十上百 MB），
+        // 素材扫描会把它当成正式素材收进去 —— 用户看到一张黑屏/播不动的壁纸，
+        // 转码失败时还会永久留下一堆坏文件。改完这里库里只会有完整成品。
+        let staging = libraryDir.deletingLastPathComponent()
+            .appendingPathComponent(".vw-staging-\(UUID().uuidString).mp4")
+        do {
+            try transcode(input: source, output: staging, info: info, size: size,
+                          start: head, end: tail, watermark: lastWatermark)
+            // 目标名可能已经被别的任务占了（并发导入）—— 重新找一个空位
+            var final = dest
+            var n = 2
+            while FileManager.default.fileExists(atPath: final.path) {
+                final = libraryDir.appendingPathComponent("\(name) \(n).mp4")
+                n += 1
+            }
+            try FileManager.default.moveItem(at: staging, to: final)
+            dest = final
+        } catch {
+            try? FileManager.default.removeItem(at: staging)
+            throw error
+        }
         onStage?("生成缩略图…")
         _ = Thumbs.image(for: dest)
         return dest

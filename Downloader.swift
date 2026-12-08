@@ -12,6 +12,9 @@ final class Downloader {
     let tool: URL
     var onProgress: ((Double) -> Void)?
     var onStage: ((String) -> Void)?
+    /// 秒播放：直链解析出来了就回调（不等下载完）。
+    /// 外面拿到就能先在桌面上播起来，下载在后台继续跑。
+    var onResolved: ((PreviewSource) -> Void)?
 
     init(tool: URL) { self.tool = tool }
 
@@ -138,6 +141,10 @@ final class Downloader {
             // 抖音改用内置 WKWebView 抓取：让抖音自己的 JS 完成 Argus 签名，
             // 我们从详情接口响应里取视频 / 实况图直链。yt-dlp 路线已确认走不通。
             let fetcher = DouyinWebFetcher()
+            // 秒播放：抖音是网页抓取，直链一截获就先回调，桌面先播，下载在后面继续
+            fetcher.onResolved = { [weak self] url, headers in
+                self?.onResolved?(PreviewSource(url: url, headers: headers))
+            }
             return try fetcher.fetch(link, into: dir, ffmpeg: ffmpeg, onStage: self.onStage)
         }
         DispatchQueue.main.async { self.onStage?("正在解析链接…") }
@@ -202,6 +209,15 @@ final class Downloader {
         //  2. 没有 4K 才退回原来的 1080p 逻辑，仍优先 h264（AVFoundation 硬解最稳）。
         // 注意顺序：分辨率优先于编码偏好。若写成 height<=2160 且 avc1 在前，
         // yt-dlp 会挑到 1080p 的 avc1 而放过 4K 的 hevc —— 等于没放开。
+        // 秒播放：直链和请求头写进这两个文件，下载开始前 yt-dlp 就会填好。
+        // 用 --print-to-file 而不是 --print：--print 会把 yt-dlp 切到安静模式，
+        // stdout 上的进度行会全部消失（下载进度就瞎了）。
+        let metaDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vw-meta-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: metaDir, withIntermediateDirectories: true)
+        let metaURLFile = metaDir.appendingPathComponent("url.txt")
+        let metaHeaderFile = metaDir.appendingPathComponent("headers.txt")
+
         var args = [
             "--no-playlist",
             "--newline",
@@ -213,6 +229,8 @@ final class Downloader {
                 + "bv*[height<=1080]/b[height<=1080]/b",
             "--merge-output-format", "mp4",
             "--remux-video", "mp4",
+            "--print-to-file", "before_dl:%(url)s", metaURLFile.path,
+            "--print-to-file", "before_dl:%(http_headers)s", metaHeaderFile.path,
             "-o", dir.appendingPathComponent("%(title).70s.%(ext)s").path,
         ]
         // 抖音唯一的通行证：借浏览器的游客 cookie（含 s_v_web_id）。
@@ -255,10 +273,11 @@ final class Downloader {
         }
 
         try p.run()
+        // 秒播放：一边下载一边盯着这两个文件，yt-dlp 一填好就把可播的远端源交出去
+        watchPreviewMeta(urlFile: metaURLFile, headerFile: metaHeaderFile, metaDir: metaDir)
         p.waitUntilExit()
         outPipe.fileHandleForReading.readabilityHandler = nil
         errPipe.fileHandleForReading.readabilityHandler = nil
-
         guard p.terminationStatus == 0 else {
             lock.lock(); let tail = errors; lock.unlock()
             let brief = tail
@@ -285,6 +304,43 @@ final class Downloader {
     }
 
     // MARK: 输出解析
+
+    /// 秒播放：盯住 yt-dlp 写出来的直链和请求头，两个文件都有内容就交出去。
+    ///
+    /// 单独一个后台线程轮询就够了 —— 这两个文件每个只写一次，写完就不再变。
+    private func watchPreviewMeta(urlFile: URL, headerFile: URL, metaDir: URL) {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let deadline = Date().addingTimeInterval(120)
+            var giveUpAt = Date.distantFuture
+            while Date() < deadline {
+                let urlText = (try? String(contentsOf: urlFile, encoding: .utf8))?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let headerText = (try? String(contentsOf: headerFile, encoding: .utf8))?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !urlText.isEmpty, !headerText.isEmpty {
+                    if let src = PreviewResolver.make(urlLine: urlText, headerLine: headerText) {
+                        if ProcessInfo.processInfo.environment["VW_PREVIEW_TEST"] != nil {
+                            print("[preview-dbg] 拿到直链 \(src.url.absoluteString.prefix(60)) 头=\(src.headers.keys.sorted())")
+                        }
+                        DispatchQueue.main.async { self?.onResolved?(src) }
+                        try? FileManager.default.removeItem(at: metaDir)
+                        return
+                    }
+                    // 拼不出可播的源：多半是文件还在写。再等一会儿，等不到就放弃。
+                    if ProcessInfo.processInfo.environment["VW_PREVIEW_TEST"] != nil {
+                        print("[preview-dbg] 拼不出源 url.len=\(urlText.count) hdr.len=\(headerText.count)")
+                    }
+                    if giveUpAt == Date.distantFuture { giveUpAt = Date().addingTimeInterval(5) }
+                    if Date() > giveUpAt {
+                        try? FileManager.default.removeItem(at: metaDir)
+                        return
+                    }
+                }
+                Thread.sleep(forTimeInterval: 0.12)
+            }
+            try? FileManager.default.removeItem(at: metaDir)
+        }
+    }
 
     private func consume(line raw: String) {
         let line = raw.trimmingCharacters(in: .whitespaces)

@@ -35,9 +35,13 @@ node server.js            # 监听 :8787，数据写到 ./data
 | `SYNC_INTERNAL_TOKEN` | 无 | gateway 模式的内部凭证，**由部署方注入，仓库里不存** |
 | `DONG_GATEWAY_DOWNLOAD` | `redirect` | `redirect` 直接 302 给客户端直连对象存储；`pipe` 由本进程转发 |
 | `DONG_GATEWAY_STRICT` | 未设 | 设 `1` 时，gateway 自检失败直接退出（默认只报错不退出） |
-| `MAIL_PROVIDER` | 未设 | `console` 只打日志 / `resend` / `aliyun`；不设＝邮箱验证未开通（仍做域名真实性校验） |
-| `MAIL_FROM` | 无 | 发信地址（需是已验证的发信域名下的邮箱） |
+| `MAIL_PROVIDER` | 未设 | `console` 只打日志 / `smtp` 普通邮箱 / `resend` / `aliyun`；不设＝邮箱验证未开通（仍做域名真实性校验） |
+| `MAIL_FROM` | 无 | 发信地址；`smtp` 模式不填时默认用 `MAIL_SMTP_USER` |
 | `MAIL_FROM_NAME` | `Dòng` | 发件人显示名 |
+| `MAIL_SMTP_HOST` | 无 | SMTP 服务器，如 `smtp.qq.com` / `smtp.163.com` / `smtp.gmail.com`（`MAIL_PROVIDER=smtp`） |
+| `MAIL_SMTP_PORT` | `465` | SMTP 端口；**465 走隐式 TLS，其它端口（如 587）自动走 STARTTLS** |
+| `MAIL_SMTP_USER` | 无 | 登录邮箱完整地址，如 `123456@qq.com`（`MAIL_PROVIDER=smtp`） |
+| `MAIL_SMTP_PASS` | 无 | 邮箱**授权码**（不是登录密码），QQ/163 在邮箱设置里生成（`MAIL_PROVIDER=smtp`） |
 | `MAIL_RESEND_KEY` | 无 | Resend API Key（`MAIL_PROVIDER=resend`） |
 | `MAIL_ALIYUN_KEY_ID` / `MAIL_ALIYUN_KEY_SECRET` | 无 | 阿里云 AccessKey（`MAIL_PROVIDER=aliyun`，邮件推送 DirectMail） |
 | `MAIL_ALIYUN_REGION` | `cn-hangzhou` | 阿里云邮件推送区域 |
@@ -160,7 +164,29 @@ App 里「登录」会直接提示不可用，不会往猜的域名发密码。
 | GET | `/api/mail/unsubscribe?u=&t=` | 退订链接（邮件里点一下即生效，免登录） |
 | GET | `/api/sync/manifest` | 清单（含 `rev`） |
 | PUT | `/api/sync/manifest` | 写清单，带 `if-match: <rev>`，对不上返回 409 |
-| PUT | `/api/sync/asset/:id` | 上传壁纸（octet-stream） |
+| PUT | `/api/sync/asset/:id` | 上传壁纸（octet-stream）；支持分片，见下 |
+
+### 分片上传（大文件）
+
+平台公网入口对**单个请求体**有 ~16MB 硬限（20MB 起 413，实测 18MB 也会被拒），
+而壁纸动辄 60MB。所以大于 8MB 的文件由客户端切片送，服务端自己拼：
+
+```
+PUT /api/sync/asset/:id
+  x-chunk-index: 0            # 第几片，从 0 开始
+  x-chunk-total: 9            # 一共几片
+  x-total-bytes: 69206016     # 整份文件大小（单片只有 8MB，配额按这个算）
+  x-content-length: 8388608   # 这一片的字节数
+```
+
+- 非最后一片返回 **202** `{received, total, bytes}`，最后一片返回 **200** `{id, bytes, sha256}`
+- 三个 `x-chunk-*` 头都没有 = 整份 PUT，行为和以前完全一样
+- 第 0 片会先删掉旧的 `.part` 残片：**不做断点续传**，重传从零开始
+  （几 MB 到几十 MB 的文件，重传比维护 offset 协议划算）
+- 配额只在第 0 片核一次，否则「净增量」会把同一个文件重复算
+- `disk` 模式拼完原地改名；`gateway` 模式拼完再把整文件推给网关
+- 客户端会先读 `/healthz` 的 `chunked` 字段，**探不到就退回「只传 ≤16MB」的老口径** ——
+  新客户端把分片打给旧服务端，旧服务端会把每片当成一整份文件写，最后一圈 200 但内容只剩最后一片
 | GET | `/api/sync/asset/:id` | 下载壁纸 |
 | DELETE | `/api/sync/asset/:id` | 删除（客户端删壁纸后回收配额） |
 

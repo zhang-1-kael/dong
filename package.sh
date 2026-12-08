@@ -11,6 +11,17 @@ API=$(plutil -extract ApiBaseURL raw Info.plist 2>/dev/null || echo "")
 DIST="dist"
 STAGE="$DIST/stage"
 
+# 构建渠道：默认 stable（正式发布）。给 QA / 内测打包时这样跑：
+#   VW_CHANNEL=qa ./package.sh
+# 包名会带 -qa 后缀，不会覆盖正式包；App 里也会写入 BuildChannel，
+# install_id 自动变成 qa-<uuid>，看板按前缀就能把测试机整批摘出去。
+CHANNEL="${VW_CHANNEL:-stable}"
+if [ "$CHANNEL" = "stable" ]; then
+  DMG="$DIST/Dòng-$VER.dmg"
+else
+  DMG="$DIST/Dòng-$VER-$CHANNEL.dmg"
+fi
+
 # 血泪教训：3.21 那个包 API 地址是空的，装上去的人再也不会检查更新，整条链路直接断掉。
 # 所以这里硬性拦住：没填地址就不许打包。
 if [ -z "$API" ] || [ "$API" = " " ]; then
@@ -18,10 +29,10 @@ if [ -z "$API" ] || [ "$API" = " " ]; then
   echo "   先填上正式地址，例如： https://dongisgood.coze.site" >&2
   exit 1
 fi
-echo "==> 打包 Dòng $VER ($BUILD)，更新服务器 $API"
+echo "==> 打包 Dòng $VER ($BUILD)，渠道 $CHANNEL，更新服务器 $API"
 
 [ -d "$STAGE" ] && mv "$STAGE" "/tmp/dong-stage.old.$(date +%s)"
-[ -f "$DIST/Dòng-$VER.dmg" ] && mv "$DIST/Dòng-$VER.dmg" "/tmp/Dong-$VER.old.$(date +%s).dmg"
+[ -f "$DMG" ] && mv "$DMG" "/tmp/Dong-$VER-$CHANNEL.old.$(date +%s).dmg"
 mkdir -p "$STAGE"
 
 # App 包名直接用「Dòng.app」：Finder、Dock、关于本机、右键菜单看到的都是这个名字，
@@ -43,20 +54,20 @@ codesign --force --deep --sign - "$STAGE/Dòng.app" 2>/dev/null || true
 echo "==> 生成 DMG"
 # hdiutil 偶尔会莫名报「无此文件或目录」，重试一次基本都能过
 if ! hdiutil create -volname "Dòng" -srcfolder "$STAGE" -ov -format UDZO \
-      "$DIST/Dòng-$VER.dmg" >/dev/null 2>&1; then
+      "$DMG" >/dev/null 2>&1; then
   echo "   第一次失败，重试…"
   sleep 1
   hdiutil create -volname "Dòng" -srcfolder "$STAGE" -ov -format UDZO \
-    "$DIST/Dòng-$VER.dmg" >/dev/null
+    "$DMG" >/dev/null
 fi
 
 mv "$STAGE" "/tmp/dong-stage.done.$(date +%s)"
-ls -lh "$DIST/Dòng-$VER.dmg"
+ls -lh "$DMG"
 echo
 echo "==> 上传到服务器时，后台要填这几个值："
 echo "    version   $VER"
 echo "    build     $BUILD"
-echo "    file_size $(stat -f%z "$DIST/Dòng-$VER.dmg")"
-echo "    sha256    $(shasum -a 256 "$DIST/Dòng-$VER.dmg" | cut -d' ' -f1)"
-echo "    download  https://<你的域名>/api/download?v=$VER&channel=stable"
+echo "    file_size $(stat -f%z "$DMG")"
+echo "    sha256    $(shasum -a 256 "$DMG" | cut -d' ' -f1)"
+echo "    download  https://<你的域名>/api/download?v=$VER&channel=$CHANNEL"
 echo "==> 完成"
