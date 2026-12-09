@@ -506,6 +506,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var activeTranscoder: Transcoder?
     /// 用户点过取消：后续回调一律静默收摊，不再往桌面顶新壁纸
     private var importCancelled = false
+
+    // MARK: 暂停现场（「暂停 → 继续 / 删除」要靠它把断点接上）
+
+    private enum ImportStage { case download, transcode }
+    private var importPaused = false
+    private var pausedStage: ImportStage = .download
+    private var pausedProgress: Double = 0
+    /// 当前阶段的进度（下载 %），暂停时记下来显示给用户
+    private var currentStageProgress: Double = 0
+    /// 续传需要：链接 + 同一个下载目录（yt-dlp 靠目录里的 .part 找断点）
+    private var pausedLink: String?
+    private var pausedTmpDir: URL?
+    /// 转码阶段暂停：记着待转的源文件，继续时从头再转
+    private var pausedSourceFile: URL?
+    private var pausedOrigin: ImportOrigin?
+    private var pausedBackground = false
     private var isDownloading = false
     private var menuPanel: MenuPanelController?
     private var playTimer: Timer?
@@ -2622,97 +2638,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        let dl = Downloader(tool: tool)
-        activeDownloader = dl
-        importCancelled = false
-        // 取消按钮：下载期间可以随时点
-        libraryWC?.setBusyCancelHandler { [weak self] in self?.cancelCurrentImport() }
-        menuPanel?.setImportCancelHandler { [weak self] in self?.cancelCurrentImport() }
-        dl.onStage = { [weak self] s in
-            guard let self else { return }
-            if background {
-                self.menuPanel?.showImportProgress(s)
-            } else {
-                self.libraryWC?.setBusy(true, progress: 0, text: s)
-            }
-        }
-        dl.onProgress = { [weak self] p in
-            guard let self else { return }
-            let text = "正在下载（\(Int(p * 100))%）…"
-            if background {
-                self.menuPanel?.showImportProgress(text, progress: p)
-            } else {
-                self.libraryWC?.setBusy(true, progress: p, text: text)
-            }
-            // 秒播放：下载进度同步给右下角浮层。
-            // 进度值不管有没有预览都要记：预览可能在下载到一半时才接管桌面
-            self.previewProgress = p
-            // 菜单栏那颗果冻当进度条用：从下往上填，填满就该好了。
-            // 只填到 92% —— 后面还有一段转码，填满变橙会让人以为已经完事。
-            MenuBarSway.shared.setProgress(min(0.92, p))
-        }
-        // 秒播放：直链解析出来就把桌面接管过去，用户不用干等下载 + 转码
-        dl.onResolved = { [weak self] src in
-            self?.beginPreview(src)
-        }
-
+        // 下载主体抽到 startDownload 里：暂停后「继续」要复用它（同一个临时目录才能续传）
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("vw-dl-\(UUID().uuidString)")
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            do {
-                let file = try dl.fetch(link, into: tmp, ffmpeg: ffmpeg)
-                DispatchQueue.main.async {
-                    // 用户已取消：这份下载白下了，直接删掉，不进队列也不上桌面
-                    if self.importCancelled {
-                        try? FileManager.default.removeItem(at: tmp)
-                        self.activeDownloader = nil
-                        return
-                    }
-                    self.activeDownloader = nil
-                    self.isDownloading = false
-                    if !background { self.libraryWC?.setBusy(false, progress: 0, text: "") }
-                    // 剩下的交给同一条优化流水线，同样不许弹窗
-                    self.enqueueImport(file, background: background, origin: origin)
-                    self.updateStatusItem()
-                }
-            } catch {
-                try? FileManager.default.removeItem(at: tmp)
-                // 用户主动取消：不是失败，不弹提示、不上报失败埋点、桌面已由 cancelCurrentImport 还原
-                if error is Downloader.Cancelled || self.importCancelled {
-                    DispatchQueue.main.async {
-                        self.activeDownloader = nil
-                        self.isDownloading = false
-                        self.updateStatusItem()
-                        self.pumpImport()
-                    }
-                    return
-                }
-                if ProcessInfo.processInfo.environment["VW_PREVIEW_TEST"] != nil {
-                    print("[preview-dbg] 下载失败：\(error.localizedDescription)")
-                }
-                DispatchQueue.main.async {
-                    self.isDownloading = false
-                    self.updateStatusItem()
-                    self.trackImport(origin, ok: false, error: error)
-                    if !background { self.libraryWC?.setBusy(false, progress: 0, text: "") }
-                    // 没下成就别让果冻一直卡在半截
-                    MenuBarSway.shared.setProgress(nil)
-                    // 秒播放：下砸了就收摊，桌面回到原来的画面
-                    if self.previewOwnsDesktop || self.previewPending {
-                        self.cancelPendingPreview()
-                        self.endPreview(finalVideo: nil)
-                    }
-                    let text = "没下载下来：\(error.localizedDescription)"
-                    if background, self.menuPanel?.isShown == true {
-                        self.menuPanel?.showImportDone(text, isError: true)
-                    } else {
-                        self.showError(error.localizedDescription)
-                    }
-                }
-            }
-        }
+        startDownload(link: link, tool: tool, ffmpeg: ffmpeg, tmp: tmp,
+                      background: background, origin: origin, isResume: false)
     }
 
     /// 判断是不是「图片直链」。
@@ -2843,6 +2773,130 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ] as CFDictionary) != nil
     }
 
+    /// 下载一条链接到指定目录。抽成独立方法是为了「暂停 → 继续」能复用：
+    /// 续传的关键是**同一个目录**（yt-dlp 靠目录里的 .part 判断从哪儿接着下）。
+    /// - Parameter isResume: true 表示这是暂停后继续，进度文案会写成「继续下载」。
+    private func startDownload(link: String, tool: URL, ffmpeg: URL, tmp: URL,
+                               background: Bool, origin: ImportOrigin, isResume: Bool) {
+        // 秒播快车道：B 站走官方接口，实测 0.3 秒拿到低清完整 mp4、1.1 秒出第一帧，
+        // 比 yt-dlp 解析（8~9 秒）快一个数量级。
+        // 续传时不再走快车道：桌面已经由暂停时还原过，别再抢一次。
+        if !isResume, BilibiliFastPreview.isBilibiliLink(link) {
+            BilibiliFastPreview.resolve(link: link) { [weak self] src in
+                guard let self, let src else { return }
+                DispatchQueue.main.async { self.beginPreview(src) }
+            }
+        }
+
+        let dl = Downloader(tool: tool)
+        activeDownloader = dl
+        importPaused = false
+        // 记下续传现场：暂停后「继续」要靠链接 + 同一个目录把 .part 接上
+        pausedLink = link
+        pausedTmpDir = tmp
+        pausedBackground = background
+        pausedOrigin = origin
+        currentStageProgress = isResume ? currentStageProgress : 0
+        // 忙碌时给「暂停」入口（暂停后变成「继续 / 删除」）
+        libraryWC?.setBusyPauseHandler(
+            pause: { [weak self] in self?.pauseCurrentImport() },
+            resume: { [weak self] in self?.resumePausedImport() },
+            discard: { [weak self] in self?.discardPausedImport() })
+        menuPanel?.setImportPauseHandler(
+            onPause: { [weak self] in self?.pauseCurrentImport() },
+            onResume: { [weak self] in self?.resumePausedImport() },
+            onDiscard: { [weak self] in self?.discardPausedImport() })
+        dl.onStage = { [weak self] s in
+            guard let self else { return }
+            if background {
+                self.menuPanel?.showImportProgress(s)
+            } else {
+                self.libraryWC?.setBusy(true, progress: 0, text: self.stageText(s, paused: false))
+            }
+        }
+        dl.onProgress = { [weak self] p in
+            guard let self else { return }
+            self.currentStageProgress = p
+            let text = isResume
+                ? "继续下载（\(Int(p * 100))%）…"
+                : "正在下载（\(Int(p * 100))%）…"
+            if background {
+                self.menuPanel?.showImportProgress(text, progress: p)
+            } else {
+                self.libraryWC?.setBusy(true, progress: p, text: text)
+            }
+            // 秒播放：下载进度同步给右下角浮层。
+            // 进度值不管有没有预览都要记：预览可能在下载到一半时才接管桌面
+            self.previewProgress = p
+            // 菜单栏那颗果冻当进度条用：从下往上填，填满就该好了。
+            // 只填到 92% —— 后面还有一段转码，填满变橙会让人以为已经完事。
+            MenuBarSway.shared.setProgress(min(0.92, p))
+        }
+        // 秒播放：直链解析出来就把桌面接管过去，用户不用干等下载 + 转码
+        if !isResume {
+            dl.onResolved = { [weak self] src in
+                self?.beginPreview(src)
+            }
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            do {
+                let file = try dl.fetch(link, into: tmp, ffmpeg: ffmpeg)
+                DispatchQueue.main.async {
+                    self.activeDownloader = nil
+                    // 用户暂停 / 删除：暂停要**保留** tmp（.part 在里面，续传靠它），
+                    // 删除已经由 discardPausedImport 清理过，这里不要重复删。
+                    if self.importPaused || self.importCancelled {
+                        self.isDownloading = false
+                        self.updateStatusItem()
+                        return
+                    }
+                    self.isDownloading = false
+                    if !background { self.libraryWC?.setBusy(false, progress: 0, text: "") }
+                    // 剩下的交给同一条优化流水线，同样不许弹窗
+                    self.enqueueImport(file, background: background, origin: origin)
+                    self.updateStatusItem()
+                }
+            } catch {
+                // 取消/暂停：保留 tmp（续传需要 .part），只在真失败时清理
+                let isPause = error is Downloader.Cancelled
+                if !isPause { try? FileManager.default.removeItem(at: tmp) }
+                if isPause || self.importPaused || self.importCancelled {
+                    DispatchQueue.main.async {
+                        self.activeDownloader = nil
+                        self.isDownloading = false
+                        self.updateStatusItem()
+                        return
+                    }
+                    return
+                }
+                if ProcessInfo.processInfo.environment["VW_PREVIEW_TEST"] != nil {
+                    print("[preview-dbg] 下载失败：\(error.localizedDescription)")
+                }
+                DispatchQueue.main.async {
+                    self.isDownloading = false
+                    self.updateStatusItem()
+                    self.trackImport(origin, ok: false, error: error)
+                    if !background { self.libraryWC?.setBusy(false, progress: 0, text: "") }
+                    // 没下成就别让果冻一直卡在半截
+                    MenuBarSway.shared.setProgress(nil)
+                    // 秒播放：下砸了就收摊，桌面回到原来的画面
+                    if self.previewOwnsDesktop || self.previewPending {
+                        self.cancelPendingPreview()
+                        self.endPreview(finalVideo: nil)
+                    }
+                    let text = "没下载下来：\(error.localizedDescription)"
+                    if background, self.menuPanel?.isShown == true {
+                        self.menuPanel?.showImportDone(text, isError: true)
+                    } else {
+                        self.showError(error.localizedDescription)
+                    }
+                }
+            }
+        }
+    }
+
     /// 网页 / 流媒体壁纸入库：不下载，URL 直接写进 streams.json，库列表立即出现。
     /// 入库不换壁纸（跟视频素材同一条规矩），点缩略图 / 右键「设为壁纸」才换。
     private func addWebWallpaper(_ link: String, background: Bool, origin: ImportOrigin) {
@@ -2937,35 +2991,129 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // MARK: 取消导入 / 下载
+    // MARK: 暂停 / 继续 / 删除
 
-    /// 用户点「取消」：停掉下载和转码、清空队列、桌面退回原来那张壁纸。
-    /// 这是用户明确提的需求——原来链接添加 / 本地导入一旦开始就只能干等，
-    /// 而且链接导入会先把预览顶到桌面上，取消了却换不回去。
-    func cancelCurrentImport() {
-        guard isImporting || isDownloading || !importQueue.isEmpty else { return }
-        importCancelled = true
-        importQueue.removeAll()
-        // 杀进程：yt-dlp 与 ffmpeg 都会因此抛出 Cancelled，各自静默收摊
+    /// 暂停导入或下载：停在当前进度，保留现场（下载的 .part、待转码的临时文件），
+    /// 由用户决定「继续」还是「删除」。用户的诉求原话：
+    /// 「点击暂停的时候，它会停在那个进度，然后你可以在那边选择是删除还是继续」。
+    func pauseCurrentImport() {
+        guard isImporting || isDownloading, !importPaused else { return }
+        importPaused = true
+        pausedStage = isDownloading ? .download : .transcode
+        pausedProgress = currentStageProgress
+        // 杀进程但**不删目录**：下载靠 .part 续传，转码靠原文件重来
         activeDownloader?.cancel()
         activeTranscoder?.cancel()
         activeDownloader = nil
         activeTranscoder = nil
         isDownloading = false
         isImporting = false
-        // 秒播放的预览如果占着桌面，立刻还回预览前那张（用户取消就该看见原来的壁纸）
+        // 暂停就把桌面还回去：别让用户盯着一个停住不动的预览
         if previewOwnsDesktop || previewPending || previewSource != nil {
             cancelPendingPreview()
             endPreview(finalVideo: nil, restoreIndex: true)
         }
         MenuBarSway.shared.setProgress(nil)
+        let pct = Int((pausedProgress * 100).rounded())
+        let stageName = pausedStage == .download ? "下载" : "处理"
+        let text = "已暂停（\(stageName) \(pct)%）"
         if libraryWC?.window?.isVisible == true {
-            libraryWC?.setBusy(false, progress: 0, text: "已取消")
+            libraryWC?.setBusyPaused(text)
         } else {
-            menuPanel?.showImportDone("已取消导入", isError: false)
+            menuPanel?.showImportPaused("\(text)，点一下继续")
         }
         updateStatusItem()
-        pumpImport()   // 队列已空，这里只是让状态收尾
+    }
+
+    /// 暂停后点「继续」：下载接着断点续传，转码从头重来（ffmpeg 不支持中途续）。
+    func resumePausedImport() {
+        guard importPaused else { return }
+        switch pausedStage {
+        case .download:
+            // 命令行测试环境 Bundle 里没有 bin/，用 App 真实路径兜底（正式 App 会走 Bundle）
+            let toolFallback = Downloader.ytdlpURL
+                ?? URL(fileURLWithPath: "/Applications/Dòng.app/Contents/Resources/bin/yt-dlp")
+            let ffmpegFallback = Transcoder.ffmpegURL
+                ?? URL(fileURLWithPath: "/Applications/Dòng.app/Contents/Resources/bin/ffmpeg")
+            guard let link = pausedLink, let tmp = pausedTmpDir,
+                  (Downloader.ytdlpURL != nil || FileManager.default.isExecutableFile(
+                    atPath: toolFallback.path)),
+                  (Transcoder.ffmpegURL != nil || FileManager.default.isExecutableFile(
+                    atPath: ffmpegFallback.path)) else {
+                importPaused = false
+                discardPausedImport()
+                return
+            }
+            importPaused = false
+            importCancelled = false
+            isDownloading = true
+            updateStatusItem()
+            if !pausedBackground {
+                libraryWC?.setBusy(true, progress: pausedProgress, text: "继续下载…")
+            } else {
+                menuPanel?.showImportProgress("继续下载…", progress: pausedProgress)
+            }
+            startDownload(link: link, tool: Downloader.ytdlpURL ?? toolFallback,
+                          ffmpeg: Transcoder.ffmpegURL ?? ffmpegFallback, tmp: tmp,
+                          background: pausedBackground, origin: pausedOrigin ?? ImportOrigin.link(
+                            provider: Analytics.provider(for: link), started: Date()),
+                          isResume: true)
+        case .transcode:
+            // 转码不能续：重新排进队列，从头转一遍（本地文件，通常几十秒）
+            guard let src = pausedSourceFile else {
+                importPaused = false
+                discardPausedImport()
+                return
+            }
+            importPaused = false
+            importCancelled = false
+            let bg = pausedBackground
+            let origin = pausedOrigin ?? ImportOrigin.local(started: Date())
+            if !bg { libraryWC?.setBusy(true, progress: 0, text: "重新处理…") }
+            enqueueImport(src, background: bg, origin: origin)
+        }
+        pausedLink = nil
+        pausedTmpDir = nil
+        pausedSourceFile = nil
+        pausedOrigin = nil
+    }
+
+    /// 暂停后点「删除」：清掉临时文件与半成品，彻底收摊。
+    func discardPausedImport() {
+        importPaused = false
+        importCancelled = true
+        if let tmp = pausedTmpDir {
+            try? FileManager.default.removeItem(at: tmp)
+        }
+        if let src = pausedSourceFile, src.path.contains("/vw-dl-") {
+            try? FileManager.default.removeItem(at: src.deletingLastPathComponent())
+        }
+        pausedLink = nil
+        pausedTmpDir = nil
+        pausedSourceFile = nil
+        pausedOrigin = nil
+        importQueue.removeAll()
+        isDownloading = false
+        isImporting = false
+        MenuBarSway.shared.setProgress(nil)
+        if libraryWC?.window?.isVisible == true {
+            libraryWC?.setBusy(false, progress: 0, text: "已删除")
+        } else {
+            menuPanel?.showImportDone("已删除", isError: false)
+        }
+        updateStatusItem()
+    }
+
+    /// 直接取消（不保留现场）：留着给「设置里关掉」这类场景，语义是彻底放弃。
+    func cancelCurrentImport() {
+        guard isImporting || isDownloading || importPaused || !importQueue.isEmpty else { return }
+        pausedTmpDir = nil
+        pausedSourceFile = nil
+        discardPausedImport()
+    }
+
+    private func stageText(_ s: String, paused: Bool) -> String {
+        paused ? "\(s)（已暂停）" : s
     }
 
     private func pumpImport() {
@@ -2987,8 +3135,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let tc = Transcoder(ffmpeg: ffmpeg)
         activeTranscoder = tc
         importCancelled = false
-        libraryWC?.setBusyCancelHandler { [weak self] in self?.cancelCurrentImport() }
-        menuPanel?.setImportCancelHandler { [weak self] in self?.cancelCurrentImport() }
+        // 转码阶段暂停后「继续」= 用这个源文件从头重转
+        pausedSourceFile = src
+        pausedBackground = quiet
+        pausedOrigin = origin
+        currentStageProgress = 0
+        libraryWC?.setBusyPauseHandler(
+            pause: { [weak self] in self?.pauseCurrentImport() },
+            resume: { [weak self] in self?.resumePausedImport() },
+            discard: { [weak self] in self?.discardPausedImport() })
+        menuPanel?.setImportPauseHandler(
+            onPause: { [weak self] in self?.pauseCurrentImport() },
+            onResume: { [weak self] in self?.resumePausedImport() },
+            onDiscard: { [weak self] in self?.discardPausedImport() })
         let label = src.lastPathComponent
         // 进度只说给"正在看的那一扇"：面板开着就说面板，否则说库窗口那条胶囊。
         // Transcoder 的回调可能在后台线程，面板是 AppKit 视图，必须回主线程再动。
@@ -3036,6 +3195,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         return
                     }
                     self.isImporting = false
+                    self.pausedSourceFile = nil
+                    self.pausedTmpDir = nil
+                    self.pausedLink = nil
                     // 导入收尾：果冻填满 → 回到平时的橙色，表示「加好了」
                     MenuBarSway.shared.setProgress(nil)
                     // 链接下载来的临时目录，入库后就删掉，别占地方

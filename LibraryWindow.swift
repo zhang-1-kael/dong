@@ -2175,9 +2175,15 @@ final class StatusPill: NSView {
     private let label = NSTextField(labelWithString: "")
     private let bar = NSProgressIndicator()
     private let cancelButton = NSButton()
+    // 暂停后露出的两个按钮
+    private let resumeButton = NSButton()
+    private let discardButton = NSButton()
     private var heightC: NSLayoutConstraint!
-    /// 点「取消」时回调外层（导入 / 下载中显示，其它时候隐藏）
+    /// 点「暂停」时回调外层
     var onCancel: (() -> Void)?
+    /// 暂停后点「继续」/「删除」
+    var onResume: (() -> Void)?
+    var onDiscard: (() -> Void)?
 
     init() {
         super.init(frame: .zero)
@@ -2205,8 +2211,8 @@ final class StatusPill: NSView {
         bar.translatesAutoresizingMaskIntoConstraints = false
         addSubview(bar)
 
-        // 取消按钮：只在「正在导入 / 下载」时露出来，让用户能中断长时间操作
-        cancelButton.title = "取消"
+        // 暂停按钮：只在「正在导入 / 下载」时露出来，让用户能停住长时间操作
+        cancelButton.title = "暂停"
         cancelButton.bezelStyle = .inline
         cancelButton.isBordered = false
         cancelButton.font = .systemFont(ofSize: 11, weight: .medium)
@@ -2216,6 +2222,21 @@ final class StatusPill: NSView {
         cancelButton.action = #selector(cancelTapped)
         cancelButton.translatesAutoresizingMaskIntoConstraints = false
         addSubview(cancelButton)
+
+        // 暂停后：继续 / 删除
+        for (b, title, sel) in [(resumeButton, "继续", #selector(resumeTapped)),
+                                (discardButton, "删除", #selector(discardTapped))] {
+            b.title = title
+            b.bezelStyle = .inline
+            b.isBordered = false
+            b.font = .systemFont(ofSize: 11, weight: .medium)
+            b.contentTintColor = .white
+            b.isHidden = true
+            b.target = self
+            b.action = sel
+            b.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(b)
+        }
 
         NSLayoutConstraint.activate([
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
@@ -2230,6 +2251,13 @@ final class StatusPill: NSView {
             cancelButton.centerXAnchor.constraint(equalTo: centerXAnchor),
             cancelButton.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 3),
             cancelButton.heightAnchor.constraint(equalToConstant: 14),
+
+            resumeButton.centerXAnchor.constraint(equalTo: centerXAnchor, constant: -22),
+            resumeButton.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 3),
+            resumeButton.heightAnchor.constraint(equalToConstant: 14),
+            discardButton.centerXAnchor.constraint(equalTo: centerXAnchor, constant: 22),
+            discardButton.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 3),
+            discardButton.heightAnchor.constraint(equalToConstant: 14),
         ])
 
         heightC = heightAnchor.constraint(equalToConstant: 32)
@@ -2238,8 +2266,26 @@ final class StatusPill: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    @objc private func cancelTapped() {
-        onCancel?()
+    @objc private func cancelTapped() { onCancel?() }
+    @objc private func resumeTapped() { onResume?() }
+    @objc private func discardTapped() { onDiscard?() }
+
+    /// 暂停态：文字停在当前进度，下面换成「继续 / 删除」
+    func showPaused(_ text: String, progress: Double) {
+        label.stringValue = text
+        bar.isHidden = false
+        bar.doubleValue = progress
+        cancelButton.isHidden = true
+        resumeButton.isHidden = false
+        discardButton.isHidden = false
+        heightC.constant = 66
+        if alphaValue < 1 {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                animator().alphaValue = 1
+            }
+        }
+        needsLayout = true
     }
 
     func show(text: String, progress: Double, busy: Bool) {
@@ -2248,6 +2294,8 @@ final class StatusPill: NSView {
         bar.doubleValue = progress
         // 忙碌时露出取消按钮并留出它那一行的高度
         cancelButton.isHidden = !busy
+        resumeButton.isHidden = true
+        discardButton.isHidden = true
         heightC.constant = busy ? 66 : 32
         if alphaValue < 1 {
             NSAnimationContext.runAnimationGroup { ctx in
@@ -2259,6 +2307,8 @@ final class StatusPill: NSView {
 
     func hide() {
         cancelButton.isHidden = true
+        resumeButton.isHidden = true
+        discardButton.isHidden = true
         guard alphaValue > 0 else { return }
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.25
@@ -3175,6 +3225,8 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
     private var hoverTestStarted = false
     /// 提示的自动收起计时器（换新内容时作废重排）
     private var busyHideWork: DispatchWorkItem?
+    /// 最近一次的忙碌进度：暂停时要把进度条停在这个值上
+    private var lastBusyProgress: Double = 0
 
     /// 三个开关的显示状态永远以 App 侧为准
     private func syncSettings() {
@@ -4406,9 +4458,29 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
         syncSettings()
     }
 
-    /// 给进度胶囊挂「取消」回调（导入 / 下载期间显示按钮）
+    /// 给进度胶囊挂「暂停」回调（导入 / 下载期间显示按钮）
     func setBusyCancelHandler(_ handler: (() -> Void)?) {
         pill?.onCancel = handler
+    }
+
+    /// 挂「暂停 / 继续 / 删除」三个回调
+    func setBusyPauseHandler(pause: @escaping () -> Void,
+                             resume: @escaping () -> Void,
+                             discard: @escaping () -> Void) {
+        pill?.onCancel = pause
+        pill?.onResume = resume
+        pill?.onDiscard = discard
+    }
+
+    /// 显示暂停态：进度停住，按钮变成「继续 / 删除」
+    func setBusyPaused(_ text: String) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { self.setBusyPaused(text) }
+            return
+        }
+        busyHideWork?.cancel()
+        busyHideWork = nil
+        pill?.showPaused(text, progress: lastBusyProgress)
     }
 
     func setBusy(_ busy: Bool, progress: Double = 0, text: String = "") {
@@ -4425,6 +4497,7 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
             pill.hide()
             return
         }
+        lastBusyProgress = progress
         pill.show(text: text.isEmpty ? (busy ? "处理中…" : "") : text,
                   progress: progress, busy: busy)
 

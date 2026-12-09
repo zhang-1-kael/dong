@@ -717,8 +717,9 @@ final class PanelLinkField: NSView, NSTextFieldDelegate {
         field.stringValue = ""
         busy = true
         busyProgress = max(0, min(1, progress))
-        // 忙碌时提示可以点它取消：不然用户不知道有这条出路
-        setPlaceholder(text + "　点这里取消", color: Ink.secondary.withAlphaComponent(0.72))
+        // 忙碌时提示可以点它暂停：不然用户不知道有这条出路
+        paused = false
+        setPlaceholder(text + "　点这里暂停", color: Ink.secondary.withAlphaComponent(0.72))
         needsDisplay = true
     }
 
@@ -726,6 +727,7 @@ final class PanelLinkField: NSView, NSTextFieldDelegate {
     func showDone(_ text: String, isError: Bool = false) {
         noticeWork?.cancel()
         busy = false
+        paused = false
         busyProgress = 0
         warning = isError
         setPlaceholder(text, color: isError
@@ -796,16 +798,34 @@ final class PanelLinkField: NSView, NSTextFieldDelegate {
 
     override func mouseEntered(with event: NSEvent) { hovered = true }
     override func mouseExited(with event: NSEvent) { hovered = false }
-    /// 正在导入时点这个框 = 取消。极简风格里不塞按钮，点一下就有反馈，
-    /// 占位文字会明说「点这里取消」。
+    /// 导入期间的点击分两种：运行中点一下=暂停；暂停中点一下=继续、右键=删除。
+    /// 极简面板不塞两个按钮，靠占位文字把话说清楚。
     var onCancelTap: (() -> Void)?
+    var onResumeTap: (() -> Void)?
+    var onDiscardTap: (() -> Void)?
+    /// true = 已暂停（点一下继续、右键删除）
+    var paused = false
 
     override func mouseDown(with event: NSEvent) {
         if busy {
-            onCancelTap?()
+            if paused { onResumeTap?() } else { onCancelTap?() }
             return
         }
         focus()
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard busy, paused else { super.rightMouseDown(with: event); return }
+        onDiscardTap?()
+    }
+
+    /// 暂停态：进度停住，文字提示「点一下继续 · 右键删除」
+    func showPaused(_ text: String) {
+        busy = true
+        paused = true
+        setPlaceholder(text + "　点一下继续 · 右键删除",
+                       color: Ink.secondary.withAlphaComponent(0.85))
+        needsDisplay = true
     }
 
     /// 悬上去给个输入光标，暗示这里能打字
@@ -1115,14 +1135,35 @@ final class PanelBody: NSView {
     func noticeLink(_ msg: String) { linkField.notice(msg) }
 
     /// 后台生成壁纸的进度：全写在这块面板的链接框里，不另开窗口
-    var onImportCancel: (() -> Void)? {
-        didSet { linkField.onCancelTap = onImportCancel }
+    var onImportCancel: (() -> Void)?
+    var onImportResume: (() -> Void)?
+    var onImportDiscard: (() -> Void)?
+    /// 直接透传到底层输入框（外层设置回调时用）
+    var linkFieldCancelTap: (() -> Void)? {
+        didSet { linkField.onCancelTap = linkFieldCancelTap }
     }
+    var linkFieldResumeTap: (() -> Void)? {
+        didSet { linkField.onResumeTap = linkFieldResumeTap }
+    }
+    var linkFieldDiscardTap: (() -> Void)? {
+        didSet { linkField.onDiscardTap = linkFieldDiscardTap }
+    }
+    /// 面板里的导入状态：running（可暂停）/ paused（可继续或删除）
+    private var importPhase: ImportPhase = .idle
+    enum ImportPhase { case idle, running, paused }
 
     func showImportProgress(_ text: String, progress: Double = 0) {
+        importPhase = .running
         linkField.showBusy(text, progress: progress)
     }
+
+    /// 暂停态：文字说明点一下继续，长按/右键删除（极简面板不塞两个按钮）
+    func showImportPaused(_ text: String) {
+        importPhase = .paused
+        linkField.showPaused(text)
+    }
     func showImportDone(_ text: String, isError: Bool = false) {
+        importPhase = .idle
         linkField.showDone(text, isError: isError)
     }
 
@@ -1714,9 +1755,26 @@ final class MenuPanelController: NSWindowController {
     /// 链接交出去之后把输入框清空，下次打开是干净的
     func clearLink() { body.clearLink() }
 
-    /// 导入中可以点「取消」：面板里那行进度旁边给个入口
+    /// 导入中可以「暂停」：面板里那个链接框点一下就暂停
     func setImportCancelHandler(_ handler: (() -> Void)?) {
         body.onImportCancel = handler
+    }
+
+    /// 暂停后：点链接框=继续，右键=删除
+    func setImportPauseHandler(onPause: (() -> Void)?,
+                               onResume: (() -> Void)?,
+                               onDiscard: (() -> Void)?) {
+        body.onImportCancel = onPause
+        body.onImportResume = onResume
+        body.onImportDiscard = onDiscard
+        body.linkFieldCancelTap = onPause
+        body.linkFieldResumeTap = onResume
+        body.linkFieldDiscardTap = onDiscard
+    }
+
+    /// 暂停态显示
+    func showImportPaused(_ text: String) {
+        body.showImportPaused(text)
     }
 
     /// 后台导入的进度 / 结论，都落在面板自己的链接框里

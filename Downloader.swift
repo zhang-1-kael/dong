@@ -248,7 +248,10 @@ final class Downloader {
             "--newline",
             "--no-warnings",
             "--no-mtime",
-            "--no-part",
+            // 不再用 --no-part：它让 yt-dlp 直接写目标文件，中断后没有 .part 可续。
+            // 去掉后 yt-dlp 会先写 .part，下次带同一个输出目录重跑就自动
+            // 「Resuming download at byte N」从断点接着下（暂停/继续要靠这个）。
+            "--continue",
             "-f", "bv*[height>=2000]/"
                 + "bv*[height<=1080][vcodec^=avc1]/bv*[height<=1080][vcodec^=hev]/"
                 + "bv*[height<=1080]/b[height<=1080]/b",
@@ -258,6 +261,10 @@ final class Downloader {
             "--print-to-file", "before_dl:%(http_headers)s", metaHeaderFile.path,
             "-o", dir.appendingPathComponent("%(title).70s.%(ext)s").path,
         ]
+        // 调试用：VW_DL_LIMIT=50K 限速，专门用来稳定复现「下载到一半暂停」（正常不设）
+        if let limit = ProcessInfo.processInfo.environment["VW_DL_LIMIT"], !limit.isEmpty {
+            args += ["--limit-rate", limit]
+        }
         // 抖音唯一的通行证：借浏览器的游客 cookie（含 s_v_web_id）。
         // 其他平台不传，行为与改动前完全一致。
         if let browser { args += ["--cookies-from-browser", browser] }
