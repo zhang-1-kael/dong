@@ -96,20 +96,39 @@ enum LockScreen {
         home.appendingPathComponent("Library/Application Support/com.apple.wallpaper/Store/Index.plist")
     }
 
-    /// 把锁屏换成这张图。失败不抛（锁屏是锦上添花，不能影响桌面正常播）。
+    /// 最近一次成功读取的系统配置缓存（写入失败时用它回滚）
+    private static var lastGoodIndex: Data?
+
+    /// 把锁屏换成这张图。
+    ///
+    /// **全程不抛、不崩、不破坏用户壁纸**——锁屏是锦上添花，绝不能因为写失败
+    /// 把用户的系统壁纸配置搞坏。三重保护：
+    ///   1. 解析不出来（系统改结构了 / 文件损坏）→ 直接放弃，一个字节都不写。
+    ///   2. 写完立刻读回校验，Idle 段没变成我们要的值 → 用备份回滚。
+    ///   3. 每次成功都留一份 lastGoodIndex，作为下一次回滚的依据。
     static func applyLockScreenFrame(_ image: URL) {
         let url = wallpaperIndexURL
-        guard let data = try? Data(contentsOf: url),
-              var root = (try? PropertyListSerialization.propertyList(
+        guard let data = try? Data(contentsOf: url) else { return }
+        // 保护 1：解析失败就收手。系统改了格式时这里会挡住，不会写坏。
+        guard let root = (try? PropertyListSerialization.propertyList(
                 from: data, options: [], format: nil)) as? [String: Any] else { return }
+        // 至少要有一个 Idle 段，否则不是我们认识的结构
+        let hasIdle = ["AllSpacesAndDisplays", "SystemDefault"].contains { sec in
+            (root[sec] as? [String: Any])?["Idle"] is [String: Any]
+        }
+        guard hasIdle else { return }
 
+        lastGoodIndex = data
+
+        guard var newRoot = root as [String: Any]? else { return }
         // 先找一个现成的 Desktop 配置当模板——结构照抄最稳，
         // 自己凭空拼一个系统可能不认。
         let template = (root["SystemDefault"] as? [String: Any])?["Desktop"]
+        let encoded = image.absoluteString
 
         var wrote = false
         for section in ["AllSpacesAndDisplays", "SystemDefault"] {
-            guard var sec = root[section] as? [String: Any],
+            guard var sec = newRoot[section] as? [String: Any],
                   var idle = sec["Idle"] as? [String: Any] else { continue }
             var content = idle["Content"] as? [String: Any] ?? [:]
             var choices = content["Choices"] as? [[String: Any]] ?? []
@@ -119,25 +138,23 @@ enum LockScreen {
             var cfg: Data?
             if let t = template as? [String: Any],
                let tc = (t["Content"] as? [String: Any])?["Choices"] as? [[String: Any]],
-               let tcfg = tc.first?["Configuration"] as? Data {
-                if var inner = (try? PropertyListSerialization.propertyList(
+               let tcfg = tc.first?["Configuration"] as? Data,
+               var inner = (try? PropertyListSerialization.propertyList(
                     from: tcfg, options: [], format: nil)) as? [String: Any] {
-                    let encoded = image.absoluteString
-                    if var u = inner["url"] as? [String: Any] {
-                        u["relative"] = encoded
-                        inner["url"] = u
-                    } else {
-                        inner["url"] = ["relative": encoded]
-                    }
-                    cfg = try? PropertyListSerialization.data(
-                        fromPropertyList: inner, format: .binary, options: 0)
+                if var u = inner["url"] as? [String: Any] {
+                    u["relative"] = encoded
+                    inner["url"] = u
+                } else {
+                    inner["url"] = ["relative": encoded]
                 }
+                cfg = try? PropertyListSerialization.data(
+                    fromPropertyList: inner, format: .binary, options: 0)
             }
             // 没有模板就自己拼一份（字段名照系统实测结果写）
             if cfg == nil {
                 let inner: [String: Any] = [
                     "type": "imageFile",
-                    "url": ["relative": image.absoluteString],
+                    "url": ["relative": encoded],
                 ]
                 cfg = try? PropertyListSerialization.data(
                     fromPropertyList: inner, format: .binary, options: 0)
@@ -155,13 +172,54 @@ enum LockScreen {
             f.locale = Locale(identifier: "en_US_POSIX")
             idle["LastSet"] = f.string(from: Date())
             sec["Idle"] = idle
-            root[section] = sec
+            newRoot[section] = sec
             wrote = true
         }
         guard wrote,
               let out = try? PropertyListSerialization.data(
-                fromPropertyList: root, format: .binary, options: 0) else { return }
-        try? out.write(to: url)
+                fromPropertyList: newRoot, format: .binary, options: 0) else { return }
+
+        // 保护 3：写之前再确认一次「输出能被解析」，防止写进去半截坏文件
+        guard (try? PropertyListSerialization.propertyList(
+                from: out, options: [], format: nil)) != nil else { return }
+
+        do {
+            try out.write(to: url)
+        } catch {
+            return
+        }
+
+        // 保护 2：读回校验。系统（或它后面的 agent）不认我们的写法时，把原文件还回去。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            guard let check = try? Data(contentsOf: url),
+                  let croot = (try? PropertyListSerialization.propertyList(
+                    from: check, options: [], format: nil)) as? [String: Any] else { return }
+            let target = image.lastPathComponent
+            let got = screenshotNameFromIdle(croot)
+            // 只有「明确读到了别的图」才回滚；读不到（结构变了）就交给下一轮重试，
+            // 免得把用户刚改好的东西又冲掉。
+            if let got, got != target, let good = lastGoodIndex, good != check {
+                try? good.write(to: url)
+            }
+        }
+    }
+
+    /// 从根字典里取出 Idle 段当前指向的文件名（取不到返回 nil）
+    static func screenshotNameFromIdle(_ root: [String: Any]) -> String? {
+        for section in ["AllSpacesAndDisplays", "SystemDefault"] {
+            guard let sec = root[section] as? [String: Any],
+                  let idle = sec["Idle"] as? [String: Any],
+                  let ch = ((idle["Content"] as? [String: Any])?["Choices"] as? [[String: Any]])?.first,
+                  let cfg = ch["Configuration"] as? Data,
+                  let inner = (try? PropertyListSerialization.propertyList(
+                    from: cfg, options: [], format: nil)) as? [String: Any],
+                  let u = inner["url"] as? [String: Any],
+                  let rel = u["relative"] as? String else { continue }
+            let path = rel.replacingOccurrences(of: "file://", with: "")
+                .removingPercentEncoding ?? rel
+            return (path as NSString).lastPathComponent
+        }
+        return nil
     }
 
     // MARK: 记住并恢复用户原本的壁纸
