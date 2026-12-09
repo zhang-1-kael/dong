@@ -551,6 +551,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 这里绝不能再去 setDesktopImageURL —— 那会把用户在系统设置里
         // 选中的扩展壁纸换成静态帧，锁屏立刻失效。
         // 但扩展不在包里（轻量构建）时必须走静态帧，否则锁屏会退回系统默认壁纸。
+        // 覆盖系统壁纸之前先把它记下来，关壁纸时好还回去
+        LockScreen.rememberOriginalIfNeeded()
         if DynamicLockScreen.isEnabled, DynamicLockScreen.extensionAvailable {
             DynamicLockScreen.deploy(video: video)
             DynamicLockScreen.notifyLibraryChanged()
@@ -702,6 +704,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if isShowing {
             rebuild()
             pushLockScreen()
+            // 兜底再推一次：启动瞬间抽帧可能还没完成（尤其刚清过缓存），或者系统壁纸
+            // 设置异步生效、被上一次的老值盖掉。等播放器与帧都就绪后再对齐一次，
+            // 确保锁屏一定等于当前这张壁纸——这是「锁屏跟桌面不一致」的最后一道保险
+            // （2026-12-09 实测遇到过启动后锁屏停留在旧图、甚至指向已删除文件的情况）。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                guard let self, self.isShowing else { return }
+                self.pushLockScreen()
+            }
         }
 
         // 自动轮换：启动时那一次等桌面窗口搭好再切，避免跟初始化抢着重建播放
@@ -3348,6 +3358,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pushLockScreen()
         } else {
             teardown()
+            // 关掉就把系统壁纸还给用户原来那张：否则锁屏/桌面仍停在
+            // 我们最后抽的那一帧，等于把他自己的壁纸吃掉了。
+            if LockScreen.hasOriginal {
+                LockScreen.restoreOriginal()
+            }
         }
         playbackPolicy.invalidate()
         updateStatusItem()

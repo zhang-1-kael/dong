@@ -190,7 +190,16 @@ final class DouyinWebFetcher: NSObject, WKScriptMessageHandler, WKNavigationDele
         return String(c.path[r])
     }
 
-    /// 原页面优先，再补一个同 aweme_id 的相反形态（note ↔ video）。
+    /// 两个形态的尝试顺序：**`/video/` 优先，`/note/` 殿后**。
+    ///
+    /// 为什么不按原页面优先：note 页（图文笔记）经常压根不发详情接口——
+    /// 2026-12-09 实测一条图文分享链接，note 页加载完成后心跳正常但一个字段都不来，
+    /// 白等到 45 秒超时才换形态；换到同 ID 的 `/video/` 页后 28 秒就截到了
+    /// 2 条候选 + 6 张静态图。而 video 页对纯图文一样会返回 `images[]`，
+    /// 所以「图文」和「视频」都能从 video 页拿，没理由先耗在 note 页上。
+    ///
+    /// 实况图（live photo）的数据确实只在 note 页的 `image_post_info` 里，
+    /// 所以 note 页仍然保留为兜底——video 页拿不到画面时会自动走到它。
     static func pageVariants(_ page: String) -> [String] {
         guard var c = URLComponents(string: page),
               let host = c.host?.lowercased(), host.contains("douyin.com"),
@@ -202,7 +211,8 @@ final class DouyinWebFetcher: NSObject, WKScriptMessageHandler, WKNavigationDele
         c.query = nil
         c.fragment = nil
         guard let alt = c.string, alt != page else { return [page] }
-        return [page, alt]
+        // note 链接：video 页先试；本来就是 video 链接：保持原顺序
+        return isNote ? [alt, page] : [page, alt]
     }
 
     /// 把抖音短链 / 移动分享页收敛成 WKWebView 能稳定截获详情接口的页面。
