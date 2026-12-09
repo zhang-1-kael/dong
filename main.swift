@@ -2296,7 +2296,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func selectWallpaper(index i: Int, via: String = "menu") {
         guard i >= 0, i < videos.count else { return }
-        // 预览期间用户自己换了壁纸：预览收摊，别跟用户抢桌面
+        // 预览期间用户自己换了壁纸：**只收预览，不动后台**。
+        // 用户的诉求（2026-12-09）：「预览的时候可以随意切换在桌面显示的壁纸，
+        // 但是后台必须要继续去下载」。所以这里只清预览播放器与桌面归属，
+        // 下载器 / 转码器一律不碰，下载进度、.part 都保留；下载完成后按老规矩入库，
+        // 不替用户把桌面换掉（他已经在看别的那张了）。
         if previewSource != nil || previewPending {
             cancelPendingPreview()
             endPreview(finalVideo: nil)
@@ -2807,7 +2811,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onResume: { [weak self] in self?.resumePausedImport() },
             onDiscard: { [weak self] in self?.discardPausedImport() })
         dl.onStage = { [weak self] s in
-            guard let self else { return }
+            guard let self, !self.importPaused, !self.importCancelled else { return }
             if background {
                 self.menuPanel?.showImportProgress(s)
             } else {
@@ -2815,7 +2819,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         dl.onProgress = { [weak self] p in
-            guard let self else { return }
+            guard let self, !self.importPaused, !self.importCancelled else { return }
             self.currentStageProgress = p
             let text = isResume
                 ? "继续下载（\(Int(p * 100))%）…"
@@ -3154,6 +3158,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let report: (String, Double) -> Void = { [weak self] text, p in
             let apply = {
                 guard let self else { return }
+                // 已暂停 / 已取消：进程可能还要过一会儿才真正退出，
+                // 这期间它会继续吐 stage 回调。一律忽略，否则界面会被反复刷回忙碌态，
+                // 用户看到的就是「点了暂停却卡在中间、进度条不动」。
+                guard !self.importPaused, !self.importCancelled else { return }
                 if quiet {
                     self.menuPanel?.showImportProgress(text, progress: p)
                 } else {

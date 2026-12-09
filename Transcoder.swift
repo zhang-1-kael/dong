@@ -296,12 +296,15 @@ final class Transcoder {
             errData = e.fileHandleForReading.readDataToEndOfFile()
             sem.signal()
         }
+        do { try track(p) } catch { return ("", "cancelled", -1) }
         do { try p.run() } catch {
+            untrack(p)
             return ("", error.localizedDescription, -1)
         }
         let outData = o.fileHandleForReading.readDataToEndOfFile()
         sem.wait()
         p.waitUntilExit()
+        untrack(p)
         return (String(data: outData, encoding: .utf8) ?? "",
                 String(data: errData, encoding: .utf8) ?? "",
                 p.terminationStatus)
@@ -609,10 +612,13 @@ final class Transcoder {
         p.standardOutput = o
         p.standardError = e
         DispatchQueue.global().async { _ = e.fileHandleForReading.readDataToEndOfFile() }
-        do { try p.run() } catch { return (Data(), -1) }
+        do { try track(p) } catch { return (Data(), -1) }
+        do { try p.run() } catch { untrack(p); return (Data(), -1) }
         let d = o.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
-        return (d, p.terminationStatus)
+        untrack(p)
+        // 被取消：返回 -1 让上层当成「探测失败」自然收摊（不要报错弹窗）
+        return (d, isCancelled ? -1 : p.terminationStatus)
     }
 
     // MARK: 转码
