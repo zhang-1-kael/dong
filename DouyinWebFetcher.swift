@@ -75,6 +75,9 @@ final class DouyinWebFetcher: NSObject, WKScriptMessageHandler, WKNavigationDele
     private var pageState: (url: String, title: String)?
     /// 秒播放：直链一截获就回调（不等下载完），外面可以先把画面播起来
     var onResolved: ((URL, [String: String]) -> Void)?
+    /// 下载字节进度（0~1）。菜单栏那颗果冻就是靠它填色的——
+    /// 抖音这条路以前完全不报进度，用户只能看着它晃、不知道下到哪儿了。
+    var onProgress: ((Double) -> Void)?
     /// 图文笔记没有详情接口时，从 SSR 页面 DOM 里捞到的素材直链（视频轨/静态图）。
     private var ssrCandidates: [(kind: String, w: Int, h: Int, url: String)] = []
 
@@ -700,7 +703,8 @@ final class DouyinWebFetcher: NSObject, WKScriptMessageHandler, WKNavigationDele
         let name = Self.safeFileName(media.title)
         let dest = dir.appendingPathComponent(name + ".mp4")
         return try Self.downloadVideo(from: media.urls, ua: Self.ua, cookie: cookieHeader,
-                                      into: dir, dest: dest)
+                                      into: dir, dest: dest,
+                                      progress: { [weak self] p in self?.onProgress?(p) })
     }
 
     /// F5.6：把纯图文笔记的静态图下载成本地图片文件。
@@ -771,10 +775,12 @@ final class DouyinWebFetcher: NSObject, WKScriptMessageHandler, WKNavigationDele
     /// 被当成 MP4 存下后 ffmpeg 找不到画面、整条导入失败），只看 HTTP 200 + 体积不够。
     /// 抽成 static 是为了能用本地 HTTP server 精确单测「跳过音频、选中真视频」。
     static func downloadVideo(from urls: [String], ua: String, cookie: String,
-                              into dir: URL, dest: URL) throws -> URL {
+                              into dir: URL, dest: URL,
+                              progress: ((Double) -> Void)? = nil) throws -> URL {
         var lastError = ""
         var skipped = 0
         let fm = FileManager.default
+        let total = max(urls.count, 1)
 
         for (index, raw) in urls.enumerated() {
             guard let url = URL(string: raw) else { continue }
@@ -784,35 +790,27 @@ final class DouyinWebFetcher: NSObject, WKScriptMessageHandler, WKNavigationDele
             if !cookie.isEmpty { req.setValue(cookie, forHTTPHeaderField: "Cookie") }
 
             do {
-                // URLSession 回调本来就在后台队列，用独立信号量等待即可，无需主线程 RunLoop
-                let sem = DispatchSemaphore(value: 0)
-                var gotData: Data?
-                var gotResp: URLResponse?
-                URLSession.shared.dataTask(with: req) { d, r, e in
-                    if let e { lastError = e.localizedDescription }
-                    gotData = d
-                    gotResp = r
-                    sem.signal()
-                }.resume()
-                _ = sem.wait(timeout: .now() + 60)
+                // 用 downloadTask 而不是 dataTask：一能拿到真实字节进度（菜单栏果冻靠它填色），
+                // 二不再把几十上百 MB 的壁纸整个读进内存。
+                let (tmp, status) = try fetchToFile(req) { p in
+                    progress?((Double(index) + p) / Double(total))
+                }
+                defer { try? fm.removeItem(at: tmp) }
 
+                let size = (try? fm.attributesOfItem(atPath: tmp.path))?[.size] as? Int64 ?? 0
                 // 阈值放宽：实况图的短视频可能只有几十 KB，不能再靠体积判断是不是视频。
-                guard let bytes = gotData, let http = gotResp as? HTTPURLResponse,
-                      http.statusCode == 200, bytes.count > 8_000 else {
+                guard status == 200, size > 8_000 else {
                     skipped += 1
                     continue
                 }
-
-                let probe = dir.appendingPathComponent("probe-\(index).mp4")
-                try bytes.write(to: probe)
-                defer { try? fm.removeItem(at: probe) }
-                guard hasVideoTrack(probe) else {
+                guard hasVideoTrack(tmp) else {
                     skipped += 1
                     lastError = "抖音返回的直链没有画面，已跳过 \(skipped) 条音频/无效地址"
                     continue
                 }
                 try? fm.removeItem(at: dest)
-                try fm.moveItem(at: probe, to: dest)
+                try fm.moveItem(at: tmp, to: dest)
+                progress?(1)
                 return dest
             } catch {
                 lastError = error.localizedDescription
@@ -833,6 +831,26 @@ final class DouyinWebFetcher: NSObject, WKScriptMessageHandler, WKNavigationDele
     static func hasVideoTrack(_ file: URL) -> Bool {
         let asset = AVURLAsset(url: file)
         return !asset.tracks(withMediaType: .video).isEmpty
+    }
+
+    /// 带进度的文件下载：用 downloadTask + delegate，边下边回报百分比。
+    ///
+    /// 以前用 `dataTask` 拿整块 Data——既拿不到进度（菜单栏果冻没法填色），
+    /// 又把整个壁纸读进内存。换成下载任务后文件直接落临时目录，
+    /// 下载完再交给调用方判断有没有视频轨。
+    private static func fetchToFile(_ req: URLRequest,
+                                    progress: ((Double) -> Void)?) throws -> (URL, Int) {
+        let sink = DownloadSink(progress: progress)
+        let session = URLSession(configuration: .ephemeral, delegate: sink, delegateQueue: nil)
+        let task = session.downloadTask(with: req)
+        task.resume()
+        _ = sink.sem.wait(timeout: .now() + 180)
+        session.finishTasksAndInvalidate()
+        if let e = sink.error { throw e }
+        guard let file = sink.file else {
+            throw Failure(message: "下载没有落盘，可能是链接已过期。")
+        }
+        return (file, sink.status)
     }
 
     private static func safeFileName(_ s: String) -> String {
@@ -897,5 +915,45 @@ final class DouyinWebFetcher: NSObject, WKScriptMessageHandler, WKNavigationDele
             throw Failure(message: "等待抖音页面响应超时，请重试；或把视频存本地拖进 Dòng。", isTimeout: true)
         }
         return value
+    }
+}
+
+/// 下载进度水槽：`URLSessionDownloadTask` 的 delegate。
+///
+/// 存在的理由只有两个：
+/// 1. 抖音这条路以前用 `dataTask`，拿不到任何字节进度，菜单栏果冻只能干晃；
+/// 2. `dataTask` 会把整个文件读进内存，几十上百 MB 的壁纸白白占着。
+private final class DownloadSink: NSObject, URLSessionDownloadDelegate {
+    private let progress: ((Double) -> Void)?
+    let sem = DispatchSemaphore(value: 0)
+    private(set) var file: URL?
+    private(set) var status = 0
+    private(set) var error: Error?
+
+    init(progress: ((Double) -> Void)?) {
+        self.progress = progress
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        let p = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
+        DispatchQueue.main.async { [weak self] in self?.progress?(min(1, max(0, p))) }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+        // 出了这个回调临时文件就会被系统删掉，必须当场搬走
+        let keep = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vw-dl-\(UUID().uuidString).bin")
+        try? FileManager.default.copyItem(at: location, to: keep)
+        file = keep
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        self.error = error
+        sem.signal()
     }
 }

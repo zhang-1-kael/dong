@@ -170,6 +170,11 @@ final class Downloader {
             fetcher.onResolved = { [weak self] url, headers in
                 self?.onResolved?(PreviewSource(url: url, headers: headers))
             }
+            // 下载进度：抖音这条路自己下载，要单独接出来，
+            // 否则菜单栏果冻只晃不填（用户会以为进度功能没了）
+            fetcher.onProgress = { [weak self] p in
+                self?.onProgress?(p)
+            }
             return try fetcher.fetch(link, into: dir, ffmpeg: ffmpeg, onStage: self.onStage)
         }
         DispatchQueue.main.async { self.onStage?("正在解析链接…") }

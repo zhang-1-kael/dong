@@ -1408,6 +1408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ///   正式接管后由外部指定换成哪张时传 false，免得来回重建两次。
     private func endPreview(finalVideo: URL?, restoreIndex: Bool = true) {
         let hadPreview = previewSource != nil
+        let wasPending = previewPending
         let backup = previewBackupIndex
         previewSource = nil
         previewBackupIndex = nil
@@ -1424,7 +1425,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 预览的桌面归属在这里统一清掉。散在各个调用点手动置 false 早晚会漏一处
         // （漏了的后果：预览早就收摊了，导入完成却还把正式壁纸顶上去，抢用户的桌面）。
         previewOwnsDesktop = false
-        guard hadPreview, restoreIndex else { return }
+        // 注意：`hadPreview` 只看 previewSource，**不看 previewPending**。
+        // 预览还在 pending（远端流已挂上预热播放器、但还没接管桌面）时，
+        // hadPreview 是 false —— 早先这里直接 return，于是不 rebuild，
+        // 桌面上那个旧播放器还挂着远端流继续播，用户点了暂停却看到画面照旧
+        // （2026-12-10 用户实测到）。
+        // 现在只要「曾经沾过预览」（pending 或已接管）就重建一次，把桌面切回正经壁纸。
+        guard hadPreview || wasPending, restoreIndex else { return }
         if let finalVideo,
            let i = videos.firstIndex(where: { $0.lastPathComponent == finalVideo.lastPathComponent }) {
             index = i
@@ -2311,9 +2318,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 但是后台必须要继续去下载」。所以这里只清预览播放器与桌面归属，
         // 下载器 / 转码器一律不碰，下载进度、.part 都保留；下载完成后按老规矩入库，
         // 不替用户把桌面换掉（他已经在看别的那张了）。
+        // 收预览时显式要求 rebuild：endPreview 内部只有在「曾经沾过预览」时才重建，
+        // 这里再兜一层，确保桌面一定回到正经壁纸（不是挂在远端流上）。
         if previewSource != nil || previewPending {
             cancelPendingPreview()
             endPreview(finalVideo: nil)
+            // pending 阶段收摊时 endPreview 可能没重建（历史行为），这里补一次，
+            // 免得「删掉预览后切壁纸切不走」。
+            if isShowing { rebuild() }
         }
         let switched = i != index
         // 切完不收起面板：频繁对比不同壁纸时，不用每次都回去点一遍图标
@@ -3097,6 +3109,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func discardPausedImport() {
         importPaused = false
         importCancelled = true
+        // 删除必须把桌面还回去：预览那条远端流正在桌面上播，
+        // 不收的话用户会看到「删掉了但视频还挂在桌面、切别的壁纸也切不走」
+        // （2026-12-10 用户实测到）。
+        if previewOwnsDesktop || previewPending || previewSource != nil {
+            cancelPendingPreview()
+            endPreview(finalVideo: nil, restoreIndex: true)
+        }
         if let tmp = pausedTmpDir {
             try? FileManager.default.removeItem(at: tmp)
         }
