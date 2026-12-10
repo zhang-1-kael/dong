@@ -2174,7 +2174,6 @@ final class DockTip: NSView {
 final class StatusPill: NSView {
     private let label = NSTextField(labelWithString: "")
     private let bar = NSProgressIndicator()
-    private let cancelButton = NSButton()
     // 暂停后露出的两个按钮
     private var heightC: NSLayoutConstraint!
     /// 点「暂停」时回调外层
@@ -2209,18 +2208,6 @@ final class StatusPill: NSView {
         bar.translatesAutoresizingMaskIntoConstraints = false
         addSubview(bar)
 
-        // 暂停按钮：只在「正在导入 / 下载」时露出来，让用户能停住长时间操作
-        cancelButton.title = "暂停"
-        cancelButton.bezelStyle = .inline
-        cancelButton.isBordered = false
-        cancelButton.font = .systemFont(ofSize: 11, weight: .medium)
-        cancelButton.contentTintColor = .white
-        cancelButton.isHidden = true
-        cancelButton.target = self
-        cancelButton.action = #selector(cancelTapped)
-        cancelButton.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(cancelButton)
-
         NSLayoutConstraint.activate([
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
             label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
@@ -2230,10 +2217,6 @@ final class StatusPill: NSView {
             bar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
             bar.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 5),
             bar.heightAnchor.constraint(equalToConstant: 3),
-
-            cancelButton.centerXAnchor.constraint(equalTo: centerXAnchor),
-            cancelButton.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 3),
-            cancelButton.heightAnchor.constraint(equalToConstant: 14),
         ])
 
         heightC = heightAnchor.constraint(equalToConstant: 32)
@@ -2242,14 +2225,12 @@ final class StatusPill: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    @objc private func cancelTapped() { onCancel?() }
 
     /// 暂停功能已按用户要求移除（2026-12-10）：这里退化成普通「进行中」显示。
     func showPaused(_ text: String, progress: Double) {
         label.stringValue = text
         bar.isHidden = false
         bar.doubleValue = progress
-        cancelButton.isHidden = false
         heightC.constant = 66
         if alphaValue < 1 {
             NSAnimationContext.runAnimationGroup { ctx in
@@ -2264,9 +2245,8 @@ final class StatusPill: NSView {
         label.stringValue = text
         bar.isHidden = !busy
         bar.doubleValue = progress
-        // 忙碌时露出取消按钮并留出它那一行的高度
-        cancelButton.isHidden = !busy
-        heightC.constant = busy ? 66 : 32
+        // 暂停按钮已按用户要求移除（2026-12-10），忙碌时只显示进度条
+        heightC.constant = busy ? 32 : 32
         if alphaValue < 1 {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.18
@@ -2276,7 +2256,6 @@ final class StatusPill: NSView {
     }
 
     func hide() {
-        cancelButton.isHidden = true
         guard alphaValue > 0 else { return }
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.25

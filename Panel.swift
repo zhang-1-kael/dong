@@ -719,7 +719,7 @@ final class PanelLinkField: NSView, NSTextFieldDelegate {
         busy = true
         busyProgress = max(0, min(1, progress))
         // 忙碌时提示可以点它暂停：不然用户不知道有这条出路
-        setPlaceholder(text + "　点这里暂停", color: Ink.secondary.withAlphaComponent(0.72))
+        setPlaceholder(text, color: Ink.secondary.withAlphaComponent(0.72))
         needsDisplay = true
     }
 
