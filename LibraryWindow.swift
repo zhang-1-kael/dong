@@ -2176,8 +2176,6 @@ final class StatusPill: NSView {
     private let bar = NSProgressIndicator()
     private let cancelButton = NSButton()
     // 暂停后露出的两个按钮
-    private let resumeButton = NSButton()
-    private let discardButton = NSButton()
     private var heightC: NSLayoutConstraint!
     /// 点「暂停」时回调外层
     var onCancel: (() -> Void)?
@@ -2223,21 +2221,6 @@ final class StatusPill: NSView {
         cancelButton.translatesAutoresizingMaskIntoConstraints = false
         addSubview(cancelButton)
 
-        // 暂停后：继续 / 删除
-        for (b, title, sel) in [(resumeButton, "继续", #selector(resumeTapped)),
-                                (discardButton, "删除", #selector(discardTapped))] {
-            b.title = title
-            b.bezelStyle = .inline
-            b.isBordered = false
-            b.font = .systemFont(ofSize: 11, weight: .medium)
-            b.contentTintColor = .white
-            b.isHidden = true
-            b.target = self
-            b.action = sel
-            b.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(b)
-        }
-
         NSLayoutConstraint.activate([
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
             label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -18),
@@ -2251,13 +2234,6 @@ final class StatusPill: NSView {
             cancelButton.centerXAnchor.constraint(equalTo: centerXAnchor),
             cancelButton.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 3),
             cancelButton.heightAnchor.constraint(equalToConstant: 14),
-
-            resumeButton.centerXAnchor.constraint(equalTo: centerXAnchor, constant: -22),
-            resumeButton.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 3),
-            resumeButton.heightAnchor.constraint(equalToConstant: 14),
-            discardButton.centerXAnchor.constraint(equalTo: centerXAnchor, constant: 22),
-            discardButton.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 3),
-            discardButton.heightAnchor.constraint(equalToConstant: 14),
         ])
 
         heightC = heightAnchor.constraint(equalToConstant: 32)
@@ -2267,17 +2243,13 @@ final class StatusPill: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     @objc private func cancelTapped() { onCancel?() }
-    @objc private func resumeTapped() { onResume?() }
-    @objc private func discardTapped() { onDiscard?() }
 
-    /// 暂停态：文字停在当前进度，下面换成「继续 / 删除」
+    /// 暂停功能已按用户要求移除（2026-12-10）：这里退化成普通「进行中」显示。
     func showPaused(_ text: String, progress: Double) {
         label.stringValue = text
         bar.isHidden = false
         bar.doubleValue = progress
-        cancelButton.isHidden = true
-        resumeButton.isHidden = false
-        discardButton.isHidden = false
+        cancelButton.isHidden = false
         heightC.constant = 66
         if alphaValue < 1 {
             NSAnimationContext.runAnimationGroup { ctx in
@@ -2294,8 +2266,6 @@ final class StatusPill: NSView {
         bar.doubleValue = progress
         // 忙碌时露出取消按钮并留出它那一行的高度
         cancelButton.isHidden = !busy
-        resumeButton.isHidden = true
-        discardButton.isHidden = true
         heightC.constant = busy ? 66 : 32
         if alphaValue < 1 {
             NSAnimationContext.runAnimationGroup { ctx in
@@ -2307,8 +2277,6 @@ final class StatusPill: NSView {
 
     func hide() {
         cancelButton.isHidden = true
-        resumeButton.isHidden = true
-        discardButton.isHidden = true
         guard alphaValue > 0 else { return }
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.25
@@ -4461,26 +4429,6 @@ final class LibraryWindowController: NSWindowController, NSPopoverDelegate {
     /// 给进度胶囊挂「暂停」回调（导入 / 下载期间显示按钮）
     func setBusyCancelHandler(_ handler: (() -> Void)?) {
         pill?.onCancel = handler
-    }
-
-    /// 挂「暂停 / 继续 / 删除」三个回调
-    func setBusyPauseHandler(pause: @escaping () -> Void,
-                             resume: @escaping () -> Void,
-                             discard: @escaping () -> Void) {
-        pill?.onCancel = pause
-        pill?.onResume = resume
-        pill?.onDiscard = discard
-    }
-
-    /// 显示暂停态：进度停住，按钮变成「继续 / 删除」
-    func setBusyPaused(_ text: String) {
-        if !Thread.isMainThread {
-            DispatchQueue.main.async { self.setBusyPaused(text) }
-            return
-        }
-        busyHideWork?.cancel()
-        busyHideWork = nil
-        pill?.showPaused(text, progress: lastBusyProgress)
     }
 
     func setBusy(_ busy: Bool, progress: Double = 0, text: String = "") {

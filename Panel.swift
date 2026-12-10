@@ -634,7 +634,6 @@ final class PanelLinkField: NSView, NSTextFieldDelegate {
         field.translatesAutoresizingMaskIntoConstraints = false
         addSubview(field)
         let fieldTrailing = field.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14)
-        fieldTrailingC = fieldTrailing
         NSLayoutConstraint.activate([
             field.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 32),
             fieldTrailing,
@@ -720,8 +719,6 @@ final class PanelLinkField: NSView, NSTextFieldDelegate {
         busy = true
         busyProgress = max(0, min(1, progress))
         // 忙碌时提示可以点它暂停：不然用户不知道有这条出路
-        paused = false
-        fieldTrailingC?.constant = -14
         setPlaceholder(text + "　点这里暂停", color: Ink.secondary.withAlphaComponent(0.72))
         needsDisplay = true
     }
@@ -730,8 +727,6 @@ final class PanelLinkField: NSView, NSTextFieldDelegate {
     func showDone(_ text: String, isError: Bool = false) {
         noticeWork?.cancel()
         busy = false
-        paused = false
-        fieldTrailingC?.constant = -14
         busyProgress = 0
         warning = isError
         setPlaceholder(text, color: isError
@@ -768,13 +763,6 @@ final class PanelLinkField: NSView, NSTextFieldDelegate {
         path.lineWidth = 1
         path.stroke()
 
-        // 暂停态：右侧画「继续」「删除」两个按钮
-        if busy, paused {
-            let (resume, discard) = pauseButtonRects()
-            drawPauseButton(resume, title: "继续", emphasized: true)
-            drawPauseButton(discard, title: "删除", emphasized: false)
-        }
-
         // 后台生成时，框底走一条细进度：不弹窗也能看见它在动
         if busy, busyProgress > 0 {
             let w = (r.width - 12) * CGFloat(min(max(busyProgress, 0), 1))
@@ -784,28 +772,6 @@ final class PanelLinkField: NSView, NSTextFieldDelegate {
                 NSBezierPath(roundedRect: bar, xRadius: 1, yRadius: 1).fill()
             }
         }
-    }
-
-    /// 画暂停态的小按钮。继续=实心强调色，删除=描边中性色。
-    private func drawPauseButton(_ r: NSRect, title: String, emphasized: Bool) {
-        let path = NSBezierPath(roundedRect: r, xRadius: 6, yRadius: 6)
-        if emphasized {
-            Brand.accent.setFill()
-            path.fill()
-        } else {
-            Ink.inputFill.setFill()
-            path.fill()
-            Ink.secondary.withAlphaComponent(0.45).setStroke()
-            path.lineWidth = 1
-            path.stroke()
-        }
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 11, weight: emphasized ? .semibold : .regular),
-            .foregroundColor: emphasized ? NSColor.white : Ink.primary,
-        ]
-        let str = NSAttributedString(string: title, attributes: attrs)
-        let size = str.size()
-        str.draw(at: NSPoint(x: r.midX - size.width / 2, y: r.midY - size.height / 2))
     }
 
     private func restyleIcon() {
@@ -831,55 +797,12 @@ final class PanelLinkField: NSView, NSTextFieldDelegate {
 
     override func mouseEntered(with event: NSEvent) { hovered = true }
     override func mouseExited(with event: NSEvent) { hovered = false }
-    /// 导入期间的点击分两种：运行中点一下=暂停；暂停后由**两个真按钮**接管。
+    /// 导入期间点一下 = 取消（暂停/继续/删除已按用户要求去掉）
     var onCancelTap: (() -> Void)?
-    var onResumeTap: (() -> Void)?
-    var onDiscardTap: (() -> Void)?
-    /// true = 已暂停：右侧显示「继续」「删除」两个按钮
-    var paused = false
-    /// 文字框右边界：暂停时要往左收，给两个按钮让位
-    private var fieldTrailingC: NSLayoutConstraint?
-
-    /// 暂停态的按钮布局（draw 与命中测试共用同一份计算，避免点错）
-    /// 返回 (继续按钮, 删除按钮) 的 rect
-    private func pauseButtonRects() -> (resume: NSRect, discard: NSRect) {
-        let h: CGFloat = 20
-        let y = bounds.midY - h / 2
-        let pad: CGFloat = 7
-        let resumeW: CGFloat = 46
-        let discardW: CGFloat = 46
-        let gap: CGFloat = 6
-        let discardX = bounds.maxX - pad - discardW
-        let resumeX = discardX - gap - resumeW
-        return (NSRect(x: resumeX, y: y, width: resumeW, height: h),
-                NSRect(x: discardX, y: y, width: discardW, height: h))
-    }
 
     override func mouseDown(with event: NSEvent) {
         guard busy else { focus(); return }
-        guard paused else { onCancelTap?(); return }
-        // 暂停态：只有点到按钮才算数，点空白处什么都不做
-        let p = convert(event.locationInWindow, from: nil)
-        let (resume, discard) = pauseButtonRects()
-        if resume.contains(p) { onResumeTap?() }
-        else if discard.contains(p) { onDiscardTap?() }
-    }
-
-    /// 暂停后不再需要右键这类隐藏操作——按钮都摆出来了。
-    override func rightMouseDown(with event: NSEvent) {
-        super.rightMouseDown(with: event)
-    }
-
-    /// 暂停态：左边写「已暂停 · 处理 12%」，右边两个按钮。
-    /// 用按钮而不是「点一下继续 · 右键删除」这种提示，是因为多数人不会去读小字，
-    /// 更不会想到右键（用户 2026-12-10 明确指出看不懂）。
-    func showPaused(_ text: String) {
-        busy = true
-        paused = true
-        setPlaceholder(text, color: Ink.secondary.withAlphaComponent(0.85))
-        // 往左收，别让文字钻到按钮底下
-        fieldTrailingC?.constant = -110
-        needsDisplay = true
+        onCancelTap?()
     }
 
     /// 悬上去给个输入光标，暗示这里能打字
@@ -1196,25 +1119,20 @@ final class PanelBody: NSView {
     var linkFieldCancelTap: (() -> Void)? {
         didSet { linkField.onCancelTap = linkFieldCancelTap }
     }
-    var linkFieldResumeTap: (() -> Void)? {
-        didSet { linkField.onResumeTap = linkFieldResumeTap }
-    }
-    var linkFieldDiscardTap: (() -> Void)? {
-        didSet { linkField.onDiscardTap = linkFieldDiscardTap }
-    }
-    /// 面板里的导入状态：running（可暂停）/ paused（可继续或删除）
+    /// 面板里的导入状态：只有「空闲」和「进行中」
     private var importPhase: ImportPhase = .idle
-    enum ImportPhase { case idle, running, paused }
+    enum ImportPhase { case idle, running }
 
     func showImportProgress(_ text: String, progress: Double = 0) {
         importPhase = .running
         linkField.showBusy(text, progress: progress)
     }
 
-    /// 暂停态：文字说明点一下继续，长按/右键删除（极简面板不塞两个按钮）
+    /// 暂停功能已按用户要求移除（2026-12-10）。
+    /// 保留同名方法只为兼容旧调用点：把它当作普通「进行中」处理。
     func showImportPaused(_ text: String) {
-        importPhase = .paused
-        linkField.showPaused(text)
+        importPhase = .running
+        linkField.showBusy(text, progress: 0)
     }
     func showImportDone(_ text: String, isError: Bool = false) {
         importPhase = .idle
@@ -1814,16 +1732,13 @@ final class MenuPanelController: NSWindowController {
         body.onImportCancel = handler
     }
 
-    /// 暂停后：点链接框=继续，右键=删除
+    /// 导入期间点链接框 = 取消（暂停/继续/删除已按用户要求移除）
     func setImportPauseHandler(onPause: (() -> Void)?,
                                onResume: (() -> Void)?,
                                onDiscard: (() -> Void)?) {
+        // 保留签名兼容旧调用点；只接上「取消」这一路
         body.onImportCancel = onPause
-        body.onImportResume = onResume
-        body.onImportDiscard = onDiscard
         body.linkFieldCancelTap = onPause
-        body.linkFieldResumeTap = onResume
-        body.linkFieldDiscardTap = onDiscard
     }
 
     /// 暂停态显示
