@@ -1412,6 +1412,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         endPreview(finalVideo: nil)
     }
 
+    /// 桌面上有没有任何「预览留下的东西」——四个标志 + 预热播放器 + 待交棒的 item，
+    /// 少判一个就会漏掉一种「播放器还在后台放声」的情况。
+    private var hasPreviewArtifact: Bool {
+        previewOwnsDesktop || previewPending || previewSource != nil
+            || previewWarmPlayer != nil || preparedPreviewItem != nil
+    }
+
     /// 预览收摊。给了 finalVideo 就直接换成那张（秒播放的正常结局）。
     /// - Parameter restoreIndex: 结束时要不要把 index 退回预览前那张。
     ///   正式接管后由外部指定换成哪张时传 false，免得来回重建两次。
@@ -3058,7 +3065,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 由用户决定「继续」还是「删除」。用户的诉求原话：
     /// 「点击暂停的时候，它会停在那个进度，然后你可以在那边选择是删除还是继续」。
     func pauseCurrentImport() {
-        guard isImporting || isDownloading, !importPaused else { return }
+        // 这个 guard 只管「能不能进入暂停的导入状态」，**不能挡住预览清理**。
+        // 早先写成 `guard ... else { return }` 时：导入已经结束（isImporting/isDownloading
+        // 都是 false）但桌面播放器还活着，点暂停就什么都不做 —— 声音照放
+        // （2026-12-10 实测复现：暂停后 players=1 rate=1.0 仍在播）。
+        let canPauseImport = (isImporting || isDownloading) && !importPaused
+        guard canPauseImport || hasPreviewArtifact else { return }
+        guard canPauseImport else {
+            // 只是有预览残留：收摊就完事，不改导入状态
+            cancelPendingPreview()
+            endPreview(finalVideo: nil, restoreIndex: true)
+            teardown()
+            if isShowing { rebuild() }
+            updateStatusItem()
+            return
+        }
         importPaused = true
         pausedStage = isDownloading ? .download : .transcode
         pausedProgress = currentStageProgress
@@ -3069,10 +3090,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activeTranscoder = nil
         isDownloading = false
         isImporting = false
-        // 暂停就把桌面还回去：别让用户盯着一个停住不动的预览
-        if previewOwnsDesktop || previewPending || previewSource != nil {
+        // 暂停就把桌面还回去：别让用户盯着一个停住不动的预览。
+        // **条件里必须带上 previewWarmPlayer**：预热播放器是真正在拉远端流的那一个，
+        // 它的生命周期和另外三个标志不完全同步（pending 被置回 false 后 warm 还活着）。
+        // 只判那三个标志会漏掉「有个播放器在后台放声」的情况
+        // （2026-12-10 用户反馈：点暂停后点什么都出声，桌面却是对的）。
+        if hasPreviewArtifact {
             cancelPendingPreview()
             endPreview(finalVideo: nil, restoreIndex: true)
+        } else {
+            // 没有任何预览痕迹，但播放器还在跑：兜底整栈停一遍。
+            // 顺手把音量压死，确保这一下之后绝不出声。
+            teardown()
+            if isShowing { rebuild() }
         }
         MenuBarSway.shared.setProgress(nil)
         let pct = Int((pausedProgress * 100).rounded())
