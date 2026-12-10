@@ -408,6 +408,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 现在只有一路解码（多屏共用），留着数组是为了少改别处的遍历
     private var players: [AVQueuePlayer] = []
     private var loopers: [AVPlayerLooper] = []
+    /// 桌面播放器的「重申静音」观察者（壁纸永远不该出声）
+    private var itemObserver: NSObjectProtocol?
     /// 素材原始尺寸缓存：主线程只查这里，永远不读文件
     private var sizeCache: [URL: CGSize] = [:]
     private var sizeLoading: Set<URL> = []
@@ -1335,7 +1337,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 只创建 item 不挂载，status 会永远停在 .unknown（实测 15 秒纹丝不动），
         // 后面「等 readyToPlay 才接管桌面」就变成了死等 —— 预览永远不会发生。
         let warm = AVPlayer()
+        // 壁纸永远不该出声。`isMuted` 在某些系统版本上会被「重新获得音频会话」重置，
+        // 所以再叠一层 volume=0（2026-12-10 用户反馈暂停后仍能听到声音）。
         warm.isMuted = true
+        warm.volume = 0
         warm.automaticallyWaitsToMinimizeStalling = false
         warm.replaceCurrentItem(with: item)
         warm.play()
@@ -1372,6 +1377,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 交棒：把 item 从预热播放器上摘下来，交给正式播放器。
         // 摘下来不会丢状态（实测仍是 readyToPlay），正式播放器拿到就能立刻开播，
         // 不用重新拉一遍流 —— 这是「秒播放」不卡顿的关键。
+        // 卸载前先把声音彻底掐死：pause 不一定会让已经建立的音频管线立刻静音，
+        // 置空 item 的瞬间还可能漏一声。volume=0 + isMuted 双保险。
+        previewWarmPlayer?.volume = 0
+        previewWarmPlayer?.isMuted = true
         previewWarmPlayer?.pause()
         previewWarmPlayer?.replaceCurrentItem(with: nil)
         previewWarmPlayer = nil
@@ -1489,7 +1498,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 远端流拉不动了（CDN 慢 / 直链过期）：收摊，桌面回到原来的画面
     private func previewFailed() {
-        guard previewSource != nil else { return }
+        // 不能只判 previewSource：预览还在 pending（流已挂上预热播放器、未接管桌面）
+        // 时它是 nil，早退就什么都不做，而那条流已经开始出声了
+        // （2026-12-10 用户反馈：点暂停 → 显示加载失败 → 开始播音频）。
+        guard previewSource != nil || previewPending || previewWarmPlayer != nil else { return }
+        cancelPendingPreview()
         endPreview(finalVideo: nil)
     }
 
@@ -1575,6 +1588,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 外接显示器时同一条素材会被解码两遍 —— 那是接屏最容易崩的地方。
         let player = AVQueuePlayer()
         player.isMuted = true
+        player.volume = 0
         player.automaticallyWaitsToMinimizeStalling = false
         player.actionAtItemEnd = .advance
 
@@ -1616,6 +1630,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         loopers.append(looper)
         players.append(player)
+        // 双保险：AVPlayerLooper 会不断替换 player 的 currentItem，
+        // 静音是设在 player 上的、理论上会一直有效，但实测有过「桌面有声音」的反馈
+        // （2026-12-10）。这里再挂一次 item 变化通知，每换一次就重申静音——
+        // 壁纸永远不该出声，这点没有商量余地。
+        player.isMuted = true
+        itemObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemNewAccessLogEntry, object: player, queue: .main
+        ) { [weak player] _ in
+            player?.isMuted = true
+        }
 
         var portraitPlan: RenderPlan?
         var firstPlan: RenderPlan?
@@ -1731,8 +1755,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func teardown() {
         FrameHealth.shared.unbind()
+        if let o = itemObserver {
+            NotificationCenter.default.removeObserver(o)
+            itemObserver = nil
+        }
         for l in loopers { l.disableLooping() }
-        for p in players { p.pause(); p.removeAllItems() }
+        for p in players {
+            // 先掐声音再停：pause 之后音频管线不是立刻断的，
+            // 置空 items 那一刻可能漏一声（用户听到过「暂停了还有声音」）。
+            p.volume = 0
+            p.isMuted = true
+            p.pause()
+            p.removeAllItems()
+        }
         for w in webViews { w.shutdown() }
         for w in windows { w.orderOut(nil); w.contentView = nil }
         loopers.removeAll()
