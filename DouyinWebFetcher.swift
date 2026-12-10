@@ -511,6 +511,26 @@ final class DouyinWebFetcher: NSObject, WKScriptMessageHandler, WKNavigationDele
         }
     }
 
+    /// 拦掉一切「不是网页」的跳转。
+    ///
+    /// 抖音页面里到处是唤起客户端的私有协议（`snssdk1128://`、`bilibrowser://`…）。
+    /// 不拦的话，WKWebView 会把这些交给系统去「找能打开的 App」，
+    /// 找不到就弹「未设定用来打开 URL … 的应用程序」——用户每次加壁纸都被打断一次
+    /// （2026-12-10 用户反馈）。我们是来偷偷拿视频直链的，不需要任何跳转，一律 cancel。
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        let url = navigationAction.request.url
+        let scheme = (url?.scheme ?? "").lowercased()
+        // 只放行 http / https / about（about:blank 是 WebView 初始状态）
+        if ["http", "https", "about"].contains(scheme) {
+            decisionHandler(.allow)
+        } else {
+            Self.diag("拦掉非网页跳转: \(url?.absoluteString.prefix(80) ?? "nil")")
+            decisionHandler(.cancel)
+        }
+    }
+
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         Self.diag("页面加载失败: \(error.localizedDescription)")
         finishEmpty()

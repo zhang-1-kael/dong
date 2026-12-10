@@ -182,9 +182,28 @@ enum WebEmbed {
 
 // MARK: - 渲染视图
 
+/// 只干一件事：把非网页协议的跳转全掐掉。
+/// 网页壁纸里若点了/触发了 `app://`、`snssdk1128://` 这类唤起协议，
+/// WKWebView 会交给系统找 App，找不到就弹「未设定用来打开 URL …」的窗，
+/// 而壁纸窗口 `ignoresMouseEvents` 用户根本点不到取消，非常糟糕。
+private final class WebNavigationGuard: NSObject, WKNavigationDelegate {
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        let scheme = (navigationAction.request.url?.scheme ?? "").lowercased()
+        if ["http", "https", "about", "data", "blob"].contains(scheme) {
+            decisionHandler(.allow)
+        } else {
+            decisionHandler(.cancel)
+        }
+    }
+}
+
 final class WebWallpaperView: NSView {
 
     private(set) var webView: WKWebView?
+    /// 必须持有：navigationDelegate 是 weak，局部变量会被立刻释放
+    private let navGuard = WebNavigationGuard()
 
     /// rAF 节流：把页面的 requestAnimationFrame 限到 capFPS。
     ///
@@ -265,6 +284,7 @@ final class WebWallpaperView: NSView {
         let wv = WKWebView(frame: bounds, configuration: cfg)
         wv.autoresizingMask = [.width, .height]
         wv.allowsLinkPreview = false
+        wv.navigationDelegate = navGuard
         // 页面加载完成前的底色用黑，避免壁纸位置白屏一闪（公开 API）
         if #available(macOS 12.0, *) { wv.underPageBackgroundColor = .black }
         addSubview(wv)
