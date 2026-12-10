@@ -3034,7 +3034,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if libraryWC?.window?.isVisible == true {
             libraryWC?.setBusyPaused(text)
         } else {
-            menuPanel?.showImportPaused("\(text)，点一下继续")
+            // 不再在文字里堆操作提示：面板右侧已经有两个真按钮了
+            menuPanel?.showImportPaused(text)
         }
         updateStatusItem()
     }
