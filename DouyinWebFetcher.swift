@@ -26,6 +26,10 @@ final class DouyinWebFetcher: NSObject, WKScriptMessageHandler, WKNavigationDele
     /// 抓取过程的诊断日志。用户真机上出现过「harness 全绿、App 里却超时」的环境差异
     /// （2026-11-16：同链接 CLI 后台线程 9s 成功，App 两轮 45s 超时），
     /// 关键节点必须留痕，出问题才能从 Console / 终端回放定位。
+    ///
+    /// 只走统一日志（`log show --predicate 'subsystem == ...'` / Console.app 都能查）。
+    /// **不要**往桌面 / 家目录写文件：那是排查期临时加的，用户 2026-12-10 明确说过
+    /// 「诊断那套不能带进发布版」，临时写盘的做法已删除，别再复活。
     static func diag(_ s: @autoclosure () -> String) {
         NSLog("[VWDouyin] \(s())")
     }
@@ -79,7 +83,9 @@ final class DouyinWebFetcher: NSObject, WKScriptMessageHandler, WKNavigationDele
     /// 抖音这条路以前完全不报进度，用户只能看着它晃、不知道下到哪儿了。
     var onProgress: ((Double) -> Void)?
     /// 图文笔记没有详情接口时，从 SSR 页面 DOM 里捞到的素材直链（视频轨/静态图）。
-    private var ssrCandidates: [(kind: String, w: Int, h: Int, url: String)] = []
+    /// `awemeID` 是这张图「属于哪条内容」——由 JS 侧尽量标出来；标不出来就是空串，
+    /// 空串的素材**不能**直接拿去当兜底（见 fetch 末尾的 covers 过滤）。
+    private var ssrCandidates: [(kind: String, w: Int, h: Int, url: String, awemeID: String)] = []
 
     /// 同步抓取：返回下载好的本地文件。可在主线程或后台线程调用。
     func fetch(_ link: String, into dir: URL, ffmpeg: URL?,
@@ -166,10 +172,23 @@ final class DouyinWebFetcher: NSObject, WKScriptMessageHandler, WKNavigationDele
         }
         // F5.6：详情接口没抓到（图文 note 页常不发详情），但 SSR 页面里捞到了目标封面大图。
         // 旧版在这里拒绝，用户做不成壁纸；现在退而用封面图做静态壁纸。
-        // 关键：仍严格只用 ssrCandidates（harvestSSR 只收 aweme_images / AWEME_DETAIL /
-        // douyinpic 大图），绝不碰 related 推荐流——旧版会把「天使壁纸」下载成「紫黑礼服」。
-        let covers = ssrCandidates.filter { $0.kind == "image" && max($0.w, $0.h) > 300 }
-            .sorted { ($0.w * $0.h) > ($1.w * $1.h) }
+        //
+        // **必须按 aweme_id 锁死**（2026-12-10 事故：贴「蜘蛛侠」，导入的却是别人的画面）。
+        // 页面上 douyinpic 的大图不止目标这一条 —— 还有站点头像、话题封面、推荐位。
+        // 只要有一张能对上目标 id，就只用「能对上」的那些；一张都对不上就直接失败，
+        // 绝不退化成「挑最大的那张」——那正是下错视频的路径。
+        let wanted = Self.awemeID(from: page) ?? ""
+        let allCovers = ssrCandidates.filter { $0.kind == "image" && max($0.w, $0.h) > 300 }
+        let lockedCovers = wanted.isEmpty ? [] : allCovers.filter { $0.awemeID == wanted }
+        Self.diag("SSR 封面：共 \(allCovers.count) 张，能对上目标 id 的 \(lockedCovers.count) 张")
+        if !allCovers.isEmpty && lockedCovers.isEmpty {
+            Self.diag("SSR 封面没有一张能对上目标 \(wanted.isEmpty ? "(无目标id)" : wanted)，拒绝兜底")
+            // 用户看到「加载失败」是必须的，但必须让他知道**不是他的链接有问题**，
+            // 而且绝不能悄悄换一张别人的图顶上（2026-12-10 用户明确反馈过这件事）。
+            throw Failure(message: "这条内容的接口没返回数据，页面上也找不到能确认属于它的原图。"
+                + "为了不给你下错视频，这里不会拿别的图顶上。请稍后重试，或换一条链接。")
+        }
+        let covers = lockedCovers.sorted { ($0.w * $0.h) > ($1.w * $1.h) }
         if let cover = covers.first {
             Self.diag("两轮都没抓到详情，改用 SSR 封面图（\(cover.w)×\(cover.h)）做静态壁纸")
             DispatchQueue.main.async { onStage?("正在下载图片…") }
@@ -314,6 +333,43 @@ final class DouyinWebFetcher: NSObject, WKScriptMessageHandler, WKNavigationDele
           // 从 SSR 页面里直接捞目标内容的素材直链。
           // 图文笔记（/note/）不发详情接口，但页面 HTML 里嵌着 <img>/<video>，
           // 用 aweme_id 或页面标题能锁定目标这条，取其原图 / 封面作为静态壁纸兜底。
+          //
+          // **为什么要逐张标 id**：2026-12-10 用户贴「蜘蛛侠」的链接，导进来的却是
+          // 另一条视频的画面。原因是这里只按「douyinpic.com + 大图」收图，
+          // 而页面上还有站点头像、话题封面、推荐位大图 —— 全是 douyinpic 的大图。
+          // 现在每张图都尽量带上它属于哪个 aweme_id，原生层只认能对上目标的那张。
+          //
+          // id 从三个地方找，越靠前越可信：
+          //   ① URL 路径里的 19 位数字（aweme_images / <19位id>/… 这种形态）
+          //   ② 图片所在节点的 data-* 属性、或最近祖先容器上的 id
+          //   ③ 页面全局的 SSR 数据（window._ROUTER_DATA / RENDER_DATA）
+          function pickID(s, node) {
+            try {
+              var m = String(s).match(/[\\/_-](\\d{19})[\\/_.-]/);
+              if (m) return m[1];
+              var el = node;
+              for (var k = 0; el && k < 6; k++, el = el.parentElement) {
+                if (el.id && /^\\d{19}$/.test(el.id)) return el.id;
+                var attrs = ['data-aweme-id', 'data-id', 'data-e2e-aweme-id'];
+                for (var a = 0; a < attrs.length; a++) {
+                  var v = el.getAttribute && el.getAttribute(attrs[a]);
+                  if (v && /^\\d{19}$/.test(v)) return v;
+                }
+              }
+              // 全页兜底：整页只有一条内容时，SSR 数据里的 id 就是它
+              var raw = window._ROUTER_DATA || window.RENDER_DATA || null;
+              if (raw && typeof raw === 'object') {
+                var txt = JSON.stringify(raw);
+                var all = txt.match(/\\d{19}/g) || [];
+                var uniq = [];
+                for (var q = 0; q < all.length && uniq.length < 2; q++)
+                  if (uniq.indexOf(all[q]) < 0) uniq.push(all[q]);
+                // 只有唯一一个 19 位 id 时才敢用；多个就无法判断，宁可返回空
+                if (uniq.length === 1) return uniq[0];
+              }
+            } catch (e) {}
+            return '';
+          }
           function harvestSSR() {
             try {
               var out = [];
@@ -322,14 +378,16 @@ final class DouyinWebFetcher: NSObject, WKScriptMessageHandler, WKNavigationDele
                 var s = imgs[i].currentSrc || imgs[i].src || '';
                 if (s.indexOf('aweme_images') >= 0 || s.indexOf('PackSourceEnum_AWEME_DETAIL') >= 0 ||
                     (s.indexOf('douyinpic.com') >= 0 && (imgs[i].naturalWidth||0) > 400)) {
-                  out.push({ kind: 'image', w: imgs[i].naturalWidth||0, h: imgs[i].naturalHeight||0, url: s });
+                  out.push({ kind: 'image', w: imgs[i].naturalWidth||0, h: imgs[i].naturalHeight||0,
+                             url: s, id: pickID(s, imgs[i]) });
                 }
               }
               var vids = document.querySelectorAll('video');
               for (var j = 0; j < vids.length && out.length < 20; j++) {
                 var vs = vids[j].currentSrc || vids[j].src || '';
                 if (vs.indexOf('http') === 0 && vs.indexOf('blob:') !== 0)
-                  out.push({ kind: 'video', w: vids[j].videoWidth||0, h: vids[j].videoHeight||0, url: vs });
+                  out.push({ kind: 'video', w: vids[j].videoWidth||0, h: vids[j].videoHeight||0,
+                             url: vs, id: pickID(vs, vids[j]) });
               }
               if (out.length) window.webkit.messageHandlers.__vwSSR.postMessage(JSON.stringify(out));
             } catch (e) {}
@@ -465,11 +523,14 @@ final class DouyinWebFetcher: NSObject, WKScriptMessageHandler, WKNavigationDele
             if let raw = message.body as? String,
                let data = raw.data(using: .utf8),
                let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-                let items = arr.compactMap { o -> (kind: String, w: Int, h: Int, url: String)? in
+                let items = arr.compactMap { o -> (kind: String, w: Int, h: Int, url: String, awemeID: String)? in
                     guard let k = o["kind"] as? String, let u = o["url"] as? String else { return nil }
-                    return (k, o["w"] as? Int ?? 0, o["h"] as? Int ?? 0, u)
+                    return (k, o["w"] as? Int ?? 0, o["h"] as? Int ?? 0, u, o["id"] as? String ?? "")
                 }
-                Self.diag("SSR 素材 \(items.count) 条: \(items.map { "\($0.kind)\($0.w)x\($0.h)" }.joined(separator: ", "))")
+                let withID = items.filter { !$0.awemeID.isEmpty }.count
+                Self.diag("SSR 素材 \(items.count) 条（\(withID) 条带 aweme_id）: "
+                    + items.map { "\($0.kind)\($0.w)x\($0.h)@\($0.awemeID.isEmpty ? "?" : $0.awemeID.suffix(4))" }
+                        .joined(separator: ", "))
                 self.ssrCandidates = items
             }
             return
@@ -773,7 +834,8 @@ final class DouyinWebFetcher: NSObject, WKScriptMessageHandler, WKNavigationDele
                 diag("静态图下载成功: \(dest.lastPathComponent) \(bytes.count) 字节（候选 \(index + 1)）")
                 return dest
             } catch {
-                lastError = error.localizedDescription
+                lastError = "候选[\(index)] 异常: \(error.localizedDescription)"
+                Self.diag("下载异常: \(lastError)")
             }
         }
         throw Failure(message: lastError.isEmpty ? "图片下载失败，请重试。" : "图片下载失败：\(lastError)")
@@ -799,6 +861,7 @@ final class DouyinWebFetcher: NSObject, WKScriptMessageHandler, WKNavigationDele
                               progress: ((Double) -> Void)? = nil) throws -> URL {
         var lastError = ""
         var skipped = 0
+        var uncertain = 0
         let fm = FileManager.default
         let total = max(urls.count, 1)
 
@@ -818,15 +881,34 @@ final class DouyinWebFetcher: NSObject, WKScriptMessageHandler, WKNavigationDele
                 defer { try? fm.removeItem(at: tmp) }
 
                 let size = (try? fm.attributesOfItem(atPath: tmp.path))?[.size] as? Int64 ?? 0
+                Self.diag("候选[\(index)] status=\(status) size=\(size) host=\(url.host ?? "?")")
+                if index < 3 { Self.diag("直链样本[\(index)]: \(raw.prefix(400))") }
                 // 阈值放宽：实况图的短视频可能只有几十 KB，不能再靠体积判断是不是视频。
                 guard status == 200, size > 8_000 else {
                     skipped += 1
+                    lastError = "候选[\(index)] HTTP \(status) 体积 \(size)"
+                    Self.diag("跳过: \(lastError)")
                     continue
                 }
-                guard hasVideoTrack(tmp) else {
+                let verdict = videoTrackVerdict(tmp)
+                Self.diag("候选[\(index)] 轨道判定 = \(verdict)")
+                switch verdict {
+                case .noVideo:
+                    // 确定没有画面：纯音频流（图文笔记配乐）/ 错误页，跳过。
                     skipped += 1
-                    lastError = "抖音返回的直链没有画面，已跳过 \(skipped) 条音频/无效地址"
+                    lastError = "候选[\(index)] 无视频轨（\(size) 字节）"
+                    Self.diag("跳过: \(lastError)")
                     continue
+                case .unknown:
+                    // **不知道**有没有画面 ≠ 没有画面。
+                    // 上一版把这种情况当「无视频轨」跳过，于是一次 loadTracks 抖动
+                    // 就能让整条导入误报成「纯图文笔记」（2026-12-10 用户实测）。
+                    // 现在放行并采用它，后面的转码（ffmpeg）才是最终裁判：
+                    // 真有画面就正常入库；真是纯音频，转码会明确失败，不会静默出错。
+                    uncertain += 1
+                    Self.diag("候选[\(index)] 轨道未知，放行交给转码裁决（\(size) 字节）")
+                case .hasVideo:
+                    break
                 }
                 try? fm.removeItem(at: dest)
                 try fm.moveItem(at: tmp, to: dest)
@@ -842,15 +924,135 @@ final class DouyinWebFetcher: NSObject, WKScriptMessageHandler, WKNavigationDele
             throw Failure(message: "这条是纯图文笔记（图片配背景音乐，画面本身不会动），"
                 + "做不成动态壁纸。请换一条会动的视频，或点开几秒会自动播放的实况图再分享。")
         }
+        // 有候选但轨道判不出来、且一个都没成：不是「纯图文笔记」，是「读不出来」。
+        // 这两件事报同一句话会把排查方向带偏（上次就是这样误判的）。
+        if uncertain > 0 {
+            throw Failure(message: "下载到文件了，但读不出它有没有画面（\(uncertain) 条候选都没读成功）。"
+                + "可能是系统视频组件临时忙不过来，请重试一次；还不行就换一条链接。")
+        }
         throw Failure(message: lastError.isEmpty
             ? "拿到视频地址了，但下载失败，可能是链接已过期。"
             : "没找到带画面的视频：\(lastError)")
     }
 
+    /// 文件里到底有没有画面。三态：有 / 没有 / **不知道**。
+    enum TrackVerdict {
+        case hasVideo
+        case noVideo
+        /// 加载失败或超时，**不能**当成「没有画面」——这是 2026-12-10 那次
+        /// 「45 条候选全被跳过、9MB 真视频也跳」的教训，别再把它折叠成 Bool。
+        case unknown
+    }
+
     /// 文件里是否真的存在视频轨。纯音频 / 错误页会返回 false。
     static func hasVideoTrack(_ file: URL) -> Bool {
-        let asset = AVURLAsset(url: file)
-        return !asset.tracks(withMediaType: .video).isEmpty
+        if case .hasVideo = videoTrackVerdict(file) { return true }
+        return false
+    }
+
+    /// 判定文件里的视频轨。**唯一正确的判断入口**，其余地方请调它。
+    ///
+    /// 不能用 `asset.tracks(withMediaType:)`：这个同步 API 在 macOS 13 起已废弃，
+    /// 实际行为是「还没异步加载完就返回空数组」，于是每一段真实视频都被判成
+    /// 「无视频轨」而跳过 —— 9MB 的清晰视频也被跳，最后误报成「纯图文笔记」
+    /// （2026-12-10 用户实测：45 条候选全被跳过，其中不乏 9MB 的真视频）。
+    ///
+    /// 正确做法是异步 `loadTracks`。这里在后台线程上同步等它（调用方本来就在
+    /// 后台队列，阻塞一下没有问题），超时 20 秒防止卡死。
+    ///
+    /// 超时给 20 秒而不是原来的 8 秒：这段等待只发生在**下载已经结束、文件已在本地**
+    /// 之后，纯读磁盘解析，正常几十毫秒就回来；8 秒在磁盘繁忙 / 文件刚落地时
+    /// 偶发不够，被截断就会退化成「unknown」，又是一次不必要的放弃。
+    static func videoTrackVerdict(_ file: URL) -> TrackVerdict {
+        // **先嗅探、再决定用哪个名字去判**。
+        //
+        // 反过来做过，是错的：先拿原名判，指望它「抛错」再重试。但名字认不出时
+        // AVFoundation 既不抛错也不返回，直接挂到超时 —— 返回的是 `.unknown` 而不是 nil，
+        // 重试分支永远走不到（2026-12-10 自测实测：无扩展名 20/20 全走满 20s 超时）。
+        //
+        // 现在就三步：读文件头 → 认出容器 → 用带正确扩展名的临时副本判。
+        // 名字本来是对的（.mp4）就别多此一举，直接判。
+        let ext = file.pathExtension.lowercased()
+        let knownExts: Set<String> = ["mp4", "m4v", "mov", "m4a", "mp3", "aac", "wav",
+                                      "webm", "mkv", "flv", "ts", "avi", "hevc"]
+        if knownExts.contains(ext) {
+            return rawTrackVerdict(file, timeout: 20) ?? .unknown
+        }
+
+        guard let kind = sniffContainer(file) else {
+            diag("文件头认不出容器格式（可能不是媒体文件）: \(file.lastPathComponent)")
+            return .unknown
+        }
+        let fm = FileManager.default
+        let probe = fm.temporaryDirectory
+            .appendingPathComponent("vw-probe-\(UUID().uuidString).\(kind)")
+        defer { try? fm.removeItem(at: probe) }
+        guard (try? fm.copyItem(at: file, to: probe)) != nil else { return .unknown }
+        diag("文件头识别为 \(kind)，换扩展名重判: \(file.lastPathComponent)")
+        return rawTrackVerdict(probe, timeout: 20) ?? .unknown
+    }
+
+    /// 读文件头前 64 字节，判断这是哪种容器。识别不出来返回 nil。
+    /// 只认常见的几种；够用就好，别把它写成万能解析器。
+    static func sniffContainer(_ file: URL) -> String? {
+        guard let h = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? h.close() }
+        let head = h.readData(ofLength: 64)
+        guard head.count >= 12 else { return nil }
+
+        func bytes(_ r: Range<Int>) -> [UInt8] { Array(head[r]) }
+        func ascii(_ r: Range<Int>) -> String { String(decoding: bytes(r), as: UTF8.self) }
+
+        // MP4 / MOV / M4V：第 4~8 字节是 "ftyp"，再看品牌
+        if head.count >= 12, ascii(4..<8) == "ftyp" {
+            let brand = ascii(8..<12)
+            if brand == "qt  " { return "mov" }
+            return "mp4"
+        }
+        // WebM / MKV：开头是 EBML 魔数 1A 45 DF A3
+        if bytes(0..<4) == [0x1A, 0x45, 0xDF, 0xA3] { return "webm" }
+        // FLV
+        if ascii(0..<3) == "FLV" { return "flv" }
+        // MPEG-TS：每 188 字节一个 0x47 同步字节
+        if head[0] == 0x47 { return "ts" }
+        // RIFF 容器（AVI）
+        if ascii(0..<4) == "RIFF", head.count >= 12, ascii(8..<12) == "AVI " { return "avi" }
+        // 裸音频：ID3 标签的 mp3 / ftyp 之外的 m4a 都已在上面覆盖
+        if ascii(0..<3) == "ID3" { return "mp3" }
+        return nil
+    }
+
+    /// 真正的判定。返回 nil 表示「读不出来」，由调用方决定要不要换扩展名重试。
+    ///
+    /// **必须用 `Task.detached`，不能用 `Task {}`**：后者继承当前 actor / 执行器，
+    /// 当调用方在主线程上阻塞等信号量时，任务被排到主线程 RunLoop 后面永远轮不上，
+    /// 双方互等 → 每次都走满超时（2026-12-10 自测实测：20 次全部 20s 超时）。
+    /// `Task.detached` 不继承上下文，会拿到自己的线程。
+    ///
+    /// **不要先问 `isPlayable`**：名字认不出时它也返回 false，于是 `.bin` / 无扩展名
+    /// 的文件会被提前判成「没画面」，换扩展名重试永远走不到（自测实测 20/20 误判）。
+    /// 只有 `loadTracks` 抛错才等于「这个名字读不了」，才需要重试。
+    private static func rawTrackVerdict(_ file: URL, timeout: TimeInterval) -> TrackVerdict? {
+        // 用 Box 收结果：信号量保证「写」一定发生在「读」之前。
+        final class Box: @unchecked Sendable { var verdict: TrackVerdict? }
+        let box = Box()
+        let sem = DispatchSemaphore(value: 0)
+
+        Task.detached(priority: .userInitiated) {
+            defer { sem.signal() }
+            do {
+                let tracks = try await AVURLAsset(url: file).loadTracks(withMediaType: .video)
+                box.verdict = tracks.isEmpty ? .noVideo : .hasVideo
+            } catch {
+                diag("loadTracks 抛错（待换扩展名重试）: \(error.localizedDescription) — \(file.lastPathComponent)")
+                box.verdict = nil
+            }
+        }
+        if sem.wait(timeout: .now() + timeout) == .timedOut {
+            diag("轨道判定 \(Int(timeout))s 超时（按 unknown 处理，不当成无画面）: \(file.lastPathComponent)")
+            return .unknown
+        }
+        return box.verdict
     }
 
     /// 带进度的文件下载：用 downloadTask + delegate，边下边回报百分比。
@@ -965,11 +1167,28 @@ private final class DownloadSink: NSObject, URLSessionDownloadDelegate {
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
         status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
-        // 出了这个回调临时文件就会被系统删掉，必须当场搬走
+        // 出了这个回调临时文件就会被系统删掉，必须当场搬走。
+        //
+        // **落盘必须带媒体扩展名**：AVFoundation 按**扩展名**选解析器，
+        // 存成 `.bin` 会得到 "Cannot Open" / 空轨道数组 —— 不管文件内容多完整。
+        // 2026-12-10 那次「45 条候选全被跳过、9MB 真视频也跳」的真根因就是这里
+        // 写死了 `.bin`（改成 downloadTask 时带进来的），跟加载时序一点关系都没有。
+        // 优先用 URL 的扩展名；抖音直链大多没有扩展名，就退到 `.mp4`。
+        let ext = Self.mediaExtension(for: downloadTask.originalRequest?.url
+                                        ?? downloadTask.currentRequest?.url)
         let keep = FileManager.default.temporaryDirectory
-            .appendingPathComponent("vw-dl-\(UUID().uuidString).bin")
+            .appendingPathComponent("vw-dl-\(UUID().uuidString).\(ext)")
         try? FileManager.default.copyItem(at: location, to: keep)
         file = keep
+    }
+
+    /// 给下载下来的临时文件挑一个 AVFoundation 认识的扩展名。
+    /// 只认视频容器；拿不到（抖音直链普遍无扩展名）就默认 mp4。
+    private static func mediaExtension(for url: URL?) -> String {
+        let known: Set<String> = ["mp4", "m4v", "mov", "m4a", "mp3", "aac", "wav",
+                                  "webm", "mkv", "flv", "ts", "m3u8", "hevc"]
+        if let e = url?.pathExtension.lowercased(), known.contains(e) { return e }
+        return "mp4"
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {

@@ -430,7 +430,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hoverCatcher: HoverCatcher?
     /// 兜底探针（挂在按钮自身的 tracking area 上）
     private var hoverProbe: StatusHoverProbe?
-    /// 进入图标后的延迟弹出任务：快速划过不弹，停住才弹
+    /// 鼠标悬停在菜单栏图标上多久自动打开面板（快速划过不弹，停住才弹）。
+    /// 历史：0.22s 太急（扫过去就弹）→ 2.0s 又嫌慢 → 2026-12-14 定为 0.5s。
+    private let hoverOpenDelay: TimeInterval = 0.5
     private var hoverOpenWork: DispatchWorkItem?
     /// 面板展开期间轮询鼠标位置，离开图标+面板一小会儿就自动收起
     private var hoverCloseTimer: Timer?
@@ -1955,7 +1957,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hoverCatcher = catcher
 
             // 兜底：按钮自己也挂一份 tracking。两份都触发时 scheduleHoverOpen 会
-            // 取消重排（幂等），只是多等 0.22s，不影响功能。
+            // 取消重排（幂等），只是多等一会儿，不影响功能。
             let probe = StatusHoverProbe()
             probe.onEnter = { [weak self] in self?.scheduleHoverOpen() }
             probe.onExit = { [weak self] in self?.cancelHoverOpen() }
@@ -1985,7 +1987,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         guard menuPanel?.isShown != true else { return }
-        hoverLog("enter → 排 0.22s")
+        hoverLog("enter → 排 2.0s")
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             // 到点再确认一次鼠标真的还在图标上（直接算按钮的屏幕矩形，不依赖事件状态）
@@ -1997,7 +1999,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.openPanelByHover(b)
         }
         hoverOpenWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + hoverOpenDelay, execute: work)
     }
 
     private func cancelHoverOpen() {
