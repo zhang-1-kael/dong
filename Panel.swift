@@ -168,9 +168,33 @@ enum BrandMark {
 
 // MARK: - 菜单栏那颗果冻：左右晃
 
+/// 菜单栏果冻真正拿来画的那张图。
+///
+/// 以前是每帧 `button.image = 帧`。但在 macOS 26 上每换一次 image，AppKit 都会走一遍
+/// NSStatusItem 的整条快照重绘（`_updateReplicants` → `_redrawReplicantSnapshot` 把整条状态栏项
+/// 重新截图 + 布局 + CA 提交），15fps 光这一项就要吃 10% CPU（2026-12-23 采样）。
+///
+/// 参考 exelban/stats 的挂法：`button.image` 留一张透明占位图只负责定宽，
+/// 动画画在子视图里，每帧只 `needsDisplay` 自己，不碰按钮的 image。
+private final class SwayIconView: NSView {
+    var image: NSImage? { didSet { needsDisplay = true } }
+
+    /// 点击穿透到按钮（同 HoverCatcher 的写法），不抢点击/悬停语义
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let image else { return }
+        // 画布是正方形，按按钮高度缩放居中
+        let side = min(24, bounds.height)
+        let rect = NSRect(x: (bounds.width - side) / 2, y: (bounds.height - side) / 2,
+                          width: side, height: side)
+        image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+    }
+}
+
 /// 状态栏图标的动效。做法是预生成一圈「转过一点角度」的帧，用定时器轮播。
-/// 直接给 NSStatusBarButton 的 layer 加 CA 动画会被菜单栏自己的布局和裁剪吃掉，
-/// 换 image 最稳：不动点击区域，不动选中高亮，也不和 variableLength 的宽度打架。
+/// 直接给 NSStatusBarButton 的 layer 加 CA 动画会被菜单栏自己的布局和裁剪吃掉；
+/// 换 image 最稳但每次都要整套快照重绘（很贵）；折中是 Stats 的办法：image 不动，画在子视图里。
 final class MenuBarSway {
     enum Mood {
         /// 不晃（壁纸关着、或系统开了「减弱动态效果」）
@@ -190,10 +214,20 @@ final class MenuBarSway {
     private static let art: CGFloat = 23
 
     private weak var button: NSStatusBarButton?
+    /// 真正画果冻的子视图（挂在 button 上，button.image 永远只是占位）
+    private weak var iconView: SwayIconView?
+    /// 透明占位图：给 variableLength 的菜单栏项撑住 24pt 宽，一次设定再也不改
+    private static let placeholder: NSImage = {
+        let img = NSImage(size: NSSize(width: canvas, height: canvas))
+        img.isTemplate = false
+        return img
+    }()
     private var baseImage: NSImage?
     private var timer: Timer?
     private var frames: [NSImage] = []
     private var frameIndex = 0
+    /// 每次 tick 跳过几帧。帧率降下来时隔帧取样，摆动周期才不会跟着变慢。
+    private var frameStep = 1
     private var mood: Mood = .off
     private var cache: [String: [NSImage]] = [:]
     /// 调试用：一共轮播了多少帧
@@ -221,13 +255,50 @@ final class MenuBarSway {
 
     /// 设置填充进度。传 nil 恢复普通图标。
     ///
+    /// **100 格口径**（用户 2026-12-23 定）：
+    ///   - 0% → 0 格（全白，还没开始填）
+    ///   - 1%…100% → 1…100 格，`round(p*100)` 正好是格子数，100 格填满 = 做好了
+    ///   - nil → 恢复成普通橙色图标
+    ///
     /// 进度按 1% 取整再比较：下载回调一秒能来十几次，不取整会一直在重绘。
     func setProgress(_ p: Double?) {
-        let next = p.map { max(0, min(1, ($0 * 100).rounded() / 100)) }
+        let next: Double?
+        if let p {
+            // 0% 必须是 0 而不是被 round 成 0 格；其余按 1% 四舍五入取整。
+            let pct = max(0, min(100, Int((p * 100).rounded())))
+            next = Double(pct) / 100.0
+        } else {
+            next = nil
+        }
         guard next != progress else { return }
         progress = next
         // 立刻换一帧，别等下一个 tick（下载卡在最后 1% 时会有明显延迟）
-        if let button { button.image = imageForCurrentFrame() ?? button.image }
+        show(imageForCurrentFrame())
+    }
+
+    /// 把绘制视图挂到按钮上（一次即可）：button.image 换成透明占位图，此后永远不动。
+    /// 视图铺满整个按钮（按钮实际 40 宽，比 24 的图多出左右留白），图标在 draw 里居中，
+    /// 跟系统原来画 button.image 的位置一致。
+    private func ensureIconView(on button: NSStatusBarButton) {
+        if let v = iconView, v.superview === button {
+            if v.frame != button.bounds { v.frame = button.bounds }
+            return
+        }
+        button.image = Self.placeholder
+        // 刚建出来时 bounds 可能还是 0；先给个兜底尺寸，之后每次 show 都会跟按钮对齐
+        let b = button.bounds
+        let fallback = NSRect(x: 0, y: 0, width: Self.canvas, height: Self.canvas)
+        let v = SwayIconView(frame: b.width > 4 && b.height > 4 ? b : fallback)
+        v.autoresizingMask = [.width, .height]
+        button.addSubview(v)
+        iconView = v
+    }
+
+    /// 所有显示都走这里：只更新子视图，不碰 button.image（不触发状态栏快照重绘）
+    private func show(_ img: NSImage?) {
+        guard let img, let button else { return }
+        ensureIconView(on: button)
+        iconView?.image = img
     }
 
     private var reduceMotion: Bool {
@@ -238,16 +309,17 @@ final class MenuBarSway {
     func update(on button: NSStatusBarButton, image: NSImage?, mood want: Mood) {
         self.button = button
         baseImage = image
+        ensureIconView(on: button)
         let target: Mood = reduceMotion ? .off : want
         if target == .off {
             stop()
-            // 停下来也用同一套 21pt 画布的 0° 帧，菜单栏宽度才不会跟着状态跳一下
-            button.image = imageForCurrentFrame() ?? image
+            // 停下来也用同一套画布的 0° 帧，菜单栏宽度才不会跟着状态跳一下
+            show(imageForCurrentFrame() ?? image)
             return
         }
         if timer != nil, mood == target {
             // 已经在晃了，情绪没变：但进度可能刚变过，补画一帧
-            button.image = imageForCurrentFrame() ?? button.image
+            show(imageForCurrentFrame())
             return
         }
         start(target)
@@ -269,14 +341,17 @@ final class MenuBarSway {
         frames = frames(for: m)
         guard !frames.isEmpty else {
             mood = .off
-            button.image = baseImage
+            show(baseImage)
             return
         }
         frameIndex = 0
         tickCount = 0
-        button.image = imageForCurrentFrame() ?? frames[0]
-        // 30 帧正好一个来回：平时 2 秒晃一次，后台干活时加快到 1.25 秒，幅度不变
-        let interval: TimeInterval = (m == .busy) ? 1.0 / 24 : 1.0 / 15
+        show(imageForCurrentFrame() ?? frames[0])
+        // 每换一帧 AppKit 都要重建整条状态栏项的快照（实测约 4.4ms/帧，15fps 就要 9% 主线程），
+        // 子视图重绘躲不掉这一步。所以帧率要省着用：
+        // 平时 6fps（隔帧取样 → 15 个姿势 / 2.5 秒一个来回），干活时 12fps（15 个姿势 / 1.25 秒）。
+        let interval: TimeInterval = (m == .busy) ? 1.0 / 12 : 1.0 / 6
+        frameStep = frames.count >= 20 ? 2 : 1
         // .common 模式：光标在别处拖拽 / 菜单跟踪时也别僵住
         let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.tick() }
         t.tolerance = interval * 0.15
@@ -285,9 +360,9 @@ final class MenuBarSway {
     }
 
     private func tick() {
-        guard let button, !frames.isEmpty else { return }
-        frameIndex = (frameIndex + 1) % frames.count
-        button.image = imageForCurrentFrame() ?? frames[frameIndex]
+        guard button != nil, !frames.isEmpty else { return }
+        frameIndex = (frameIndex + frameStep) % frames.count
+        show(imageForCurrentFrame() ?? frames[frameIndex])
         tickCount += 1
     }
 
@@ -339,7 +414,7 @@ final class MenuBarSway {
         // 顺便把「进度填充」各档也导出来，肉眼核对水线位置和描边
         let base = frames(for: .busy)
         if let first = base.first {
-            for p in [0.0, 0.25, 0.5, 0.75, 0.92] {
+            for p in [0.0, 0.01, 0.02, 0.05, 0.25, 0.5, 0.75, 0.92, 0.97, 1.0] {
                 let img = Self.filled(first, progress: p)
                 guard let tiff = img.tiffRepresentation,
                       let rep = NSBitmapImageRep(data: tiff),
@@ -436,7 +511,30 @@ final class MenuBarSway {
             dark.draw(in: full)
         }
         // 3. 已填充：原图裁到水位以下（NSGraphicsContext 原点在左下角，正好是从下往上）
-        let level = artBounds.origin.y + artBounds.height * CGFloat(progress)
+        //
+        // **100 格口径**（用户 2026-12-23 定）：
+        //   格子数 = round(progress × 100)：0 格 = 全白，100 格 = 整颗橙色
+        //   （走上面 progress >= 0.995 直接返回原图）。
+        //
+        // 水位 = 图案底边 + 高度 × 格数/100 —— 严格 1 格 = 1%，格数越多越高。
+        //
+        // 为什么不能直接用「高度 × 格数/100」：
+        //   图案高约 16pt，1 格 = 0.16pt 肉眼看不出；
+        //   更关键的是**深色描边（darkLayer）画在橙色上面**，盖住底部约 2pt
+        //   （2026-12-23 像素扫描：1/2/5% 的图里一个橙色像素都没有）。
+        // 做法：低格数用「可见台阶」——1 格 = 2.2pt，2 格 = 2.4pt，3 格 = 2.6pt…
+        // 每一步 0.2pt（约半个像素）都能看出在涨，12 格后接上真实比例（16pt×pct/100）。
+        // 公式：h = max(真实比例, 2pt + 格数×0.2pt)；取两者大 —— 严格单调，100 格填满。
+        let pct = max(0, min(100, Int((progress * 100).rounded())))
+        let baseBottom = artBounds.origin.y
+        let level: CGFloat
+        if pct == 0 {
+            level = baseBottom
+        } else {
+            let real = artBounds.height * CGFloat(pct) / 100.0
+            let stepwise = 2.0 + CGFloat(pct) * 0.2   // 台阶：1 格 2.2pt，2 格 2.4pt…
+            level = baseBottom + min(artBounds.height, max(real, stepwise))
+        }
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: NSRect(x: 0, y: 0, width: canvas,
                                   height: max(0, level))).addClip()

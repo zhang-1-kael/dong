@@ -513,6 +513,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 当前阶段的进度（下载 %），用于界面显示
     private var currentStageProgress: Double = 0
+    /// 菜单栏果冻上一次设到的进度（只许前进，防止 onStage 的 0 把进度打回）
+    private var lastJellyProgress: Double = 0
     private var isDownloading = false
     private var menuPanel: MenuPanelController?
     private var playTimer: Timer?
@@ -703,6 +705,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self, self.isShowing else { return }
                 self.pushLockScreen()
             }
+            // 看门狗：系统随时可能把 Idle 段写回 default（2026-12-23 实测）。
+            // 它每 12 秒看一次，发现被写走就补回来——光推一次不够。
+            LockScreen.startWatchdog()
         }
 
         // 自动轮换：启动时那一次等桌面窗口搭好再切，避免跟初始化抢着重建播放
@@ -835,12 +840,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MenuBarSway.shared.setProgress(p)
         }
 
-        // 调试用：VW_SWAY_TEST=1 跑 1.2 秒，回报果冻轮播了几帧
+        // 调试用：VW_SWAY_TEST=1 跑 1.2 秒，回报果冻轮播了几帧、图标视图有没有挂上
         if ProcessInfo.processInfo.environment["VW_SWAY_TEST"] != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                let img = self.statusItem?.button?.image
+                let btn = self.statusItem?.button
+                let subs = btn?.subviews.map { "\(type(of: $0)) \(NSStringFromRect($0.frame))" } ?? []
                 print("[sway] ticks=\(MenuBarSway.shared.tickCount) "
-                      + "image=\(img?.size ?? .zero) alpha=\(self.statusItem?.button?.alphaValue ?? -1)")
+                      + "button=\(NSStringFromRect(btn?.frame ?? .zero)) "
+                      + "image=\(btn?.image?.size ?? .zero) alpha=\(btn?.alphaValue ?? -1)")
+                print("[sway] subviews=\(subs)")
                 exit(0)
             }
         }
@@ -1513,7 +1521,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         previewWarmPlayer = nil
     }
 
+    /// 上一次真正生效的屏幕参数指纹。
+    /// 用来区分「屏幕真的变了」和「系统发了一串没用的通知」——
+    /// 后者会连发几百次 didChangeScreenParametersNotification，
+    /// 每次 rebuild 都要重建窗口/播放器，30 多 ms × 几百 = 主线程被占满、
+    /// 桌面先 teardown 再新建 → 整屏黑、点不动（2026-12-21 实测一秒 98 次）。
+    private var screenFingerprint: String?
+    private var screenChangedCount = 0
+
+    private func currentScreenFingerprint() -> String {
+        // 只取「真的影响布局」的三样：数量、每屏的 frame、缩放系数。
+        // 刷率/亮度/录屏之类不改这几样的通知不该触发重建。
+        let parts = NSScreen.screens.map { s -> String in
+            let f = s.frame
+            return "\(Int(f.origin.x)),\(Int(f.origin.y)),\(Int(f.width)),\(Int(f.height))@\(s.backingScaleFactor)"
+        }
+        return parts.sorted().joined(separator: "|")
+    }
+
     @objc private func screenChanged() {
+        screenChangedCount += 1
+        let now = currentScreenFingerprint()
+        // 首次：没有基线，记下来并重建一次（和以前一致，插屏后要重新对齐）
+        guard let last = screenFingerprint else {
+            screenFingerprint = now
+            if isShowing { rebuild() }
+            return
+        }
+        if now == last {
+            // 假通知：指纹一模一样。**不重建**。
+            // 只打一行摘要，避免把日志淹没（真实变化那行会打全量指纹）
+            if screenChangedCount % 60 == 1 {
+                NSLog("[Dòng] screenChanged 忽略疑似假通知（累计 %d 次）", screenChangedCount)
+            }
+            return
+        }
+        screenFingerprint = now
+        screenChangedCount = 0
+        NSLog("[Dòng] screenChanged 真实变化，重建。指纹: %@ → %@", last, now)
         if isShowing { rebuild() }
     }
 
@@ -2674,6 +2719,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         isDownloading = true
+        // 每贴一条新链接，果冻进度从头算（上一条留下的进度不能把这条挡住）
+        // **不要在解析阶段就 setProgress(0)**：那样果冻会立刻变成「全白 0%」，
+        // 解析抖音页面要 3 秒以上，用户只看到一片白，以为卡住了。
+        // 解析期间让果冻保持普通橙色快晃（swayMood=.busy），等真开始下载再说。
+        lastJellyProgress = 0
+        MenuBarSway.shared.setProgress(nil)
         updateStatusItem()   // 果冻切到"忙"的晃法
         if background {
             menuPanel?.showImportProgress("正在解析链接…")
@@ -2737,6 +2788,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         isDownloading = true
+        lastJellyProgress = 0
+        // 和视频链接一致：解析/下载前不先设 0（免得白屏），保持普通橙色快晃
+        MenuBarSway.shared.setProgress(nil)
         updateStatusItem()
         if background {
             menuPanel?.showImportProgress("正在下载图片…")
@@ -2872,7 +2926,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.previewProgress = p
             // 菜单栏那颗果冻当进度条用：从下往上填，填满就该好了。
             // 只填到 92% —— 后面还有一段转码，填满变橙会让人以为已经完事。
-            MenuBarSway.shared.setProgress(min(0.92, p))
+            // **只许前进**：yt-dlp 换流/重试时百分比可能回退，果冻不能跟着往回缩。
+            let dlP = min(0.92, p)
+            if dlP > self.lastJellyProgress {
+                self.lastJellyProgress = dlP
+                MenuBarSway.shared.setProgress(dlP)
+            }
         }
         // 秒播放：直链解析出来就把桌面接管过去，用户不用干等下载 + 转码
         if !isResume {
@@ -3082,6 +3141,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         activeTranscoder = tc
         importCancelled = false
         currentStageProgress = 0
+        // 每处理一条壁纸，果冻进度从头开始算（否则上一条的 100 会把这条卡住）
+        // 注意：下载阶段的进度在更早的地方已设过 lastJellyProgress，
+        // 这里只动「转码这一步的起点」——下载已经在跑时 lastJellyProgress 应是 0.92 附近；
+        // 若是本地文件直接进转码，它本来就是 0。
+        if lastJellyProgress > 0.92 { lastJellyProgress = 0.92 }
         let label = src.lastPathComponent
         // 进度只说给"正在看的那一扇"：面板开着就说面板，否则说库窗口那条胶囊。
         // Transcoder 的回调可能在后台线程，面板是 AppKit 视图，必须回主线程再动。
@@ -3096,6 +3160,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.menuPanel?.showImportProgress(text, progress: p)
                 } else {
                     self.libraryWC?.setBusy(true, progress: p, text: text)
+                }
+                // 菜单栏果冻 100 格：下载占前 92 格，转码把最后 8 格（92%→100%）填完。
+                // 100 格填满 = 这条壁纸真的做好了（用户 2026-12-23 定）。
+                // **只许前进**：onStage 每次都会 report(..., 0) 把 p 清零，
+                // 若照着它设置就会把进度条打回 92% —— 表现为忽长忽短。
+                let target = 0.92 + 0.08 * min(max(p, 0), 1)
+                if target > self.lastJellyProgress {
+                    self.lastJellyProgress = target
+                    MenuBarSway.shared.setProgress(target)
                 }
             }
             if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
@@ -3273,10 +3346,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if on {
             rebuild()
             pushLockScreen()
+            LockScreen.startWatchdog()
         } else {
             teardown()
             // 关掉就把系统壁纸还给用户原来那张：否则锁屏/桌面仍停在
             // 我们最后抽的那一帧，等于把他自己的壁纸吃掉了。
+            // 同时停掉看门狗——否则它会把用户想撤掉的锁屏帧又写回去。
+            LockScreen.stopWatchdog()
             if LockScreen.hasOriginal {
                 LockScreen.restoreOriginal()
             }
@@ -3325,7 +3401,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setLockSync(_ on: Bool) {
         syncLockScreen = on
         UserDefaults.standard.set(on, forKey: "syncLockScreen")
-        if on { pushLockScreen() }
+        if on {
+            pushLockScreen()
+            LockScreen.startWatchdog()
+        } else {
+            // 关了就停看门狗，否则它会把用户想撤掉的锁屏帧又写回去
+            LockScreen.stopWatchdog()
+        }
         libraryWC?.reload()
         Analytics.shared.track("lock_screen_toggle", ["on": on])
     }

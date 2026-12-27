@@ -66,11 +66,19 @@ enum LockScreen {
             //    它会把整个 Index.plist 按内存状态重写一遍，Idle 段也会被写成 default。
             //    如果我们在它落盘之前写 Idle，就会被它覆盖掉（实测：紧挨着写无效，
             //    等 2~3 秒后再写就稳住了）。所以这里延迟 + 稍后再补一次。
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
-                applyLockScreenFrame(image)
-                // 再补一次：偶尔系统会晚一点又重写一遍，补写一次就稳了
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-                    applyLockScreenFrame(image)
+            // 把读写挪到后台队列（原来在 main 上做 ~4ms 文件 IO，连切壁纸时会卡 UI）
+            // ① t=0：立刻写一次，锁屏先跟上，把 5 秒不一致窗口压到接近 0
+            // ② t=2.5s：等 setDesktopImageURL 落盘后系统会重写 plist、把 Idle 打回 default，必须补
+            // ③ t=4.5s：偶尔系统还会晚点再重写一遍，再补一次
+            // 用全局后台队列阻塞等待（不能阻塞 main / 也不能阻塞 desktopQueue 自己）。
+            func later(_ delay: TimeInterval, _ work: @escaping () -> Void) {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: work)
+            }
+            applyLockScreenFrame(image)          // ① 立刻写（窗口 5s → ≈0）
+            later(2.5) {
+                applyLockScreenFrame(image)      // ② 系统落盘重写后补
+                later(2.0) {
+                    applyLockScreenFrame(image)  // ③ 再补一次
                 }
             }
         }
@@ -294,9 +302,129 @@ enum LockScreen {
                 return
             }
             DispatchQueue.main.async {
+                // 记下当前该用的帧（看门狗靠它判断 Idle 有没有被系统写走）
+                latestLock.lock()
+                desiredLockFrame = frame
+                latestLock.unlock()
                 setDesktopPicture(frame)
                 completion?()
             }
         }
+    }
+
+    // MARK: - 看门狗：系统会把 Idle 段写回 default，我们得盯着补写
+
+    /// 最近一次「该显示的锁屏帧」。看门狗发现 Idle 不是它，就重写一次。
+    /// 为什么需要它：`setDesktopImageURL` 是异步落盘的，系统完成后会把整份
+    /// Index.plist 按内存状态重写一遍，**Idle 段被写回 default**（2026-12-23 实测：
+    /// 锁屏段的 LastSet 停在 11-26，一直没被保留）。App 写进去的值撑不了多久。
+    private static var desiredLockFrame: URL?
+    private static var watchdogTimer: Timer?
+    private static var lastWatchdogCheck = Date.distantPast
+    /// 连续失败太多次就放弃本轮（比如系统结构真变了），25 次 ≈ 5 分钟
+    private static var watchdogRetries = 0
+
+    /// 启动看门狗。幂等——重复调用只起一个 Timer。
+    ///
+    /// 轮询间隔 3 秒（2026-12-23 从 12 秒改下来）：12 秒时存在一个最多 12 秒的
+    /// 「锁屏瞬间撞上系统写回 default」窗口，表现为锁屏是旧图、解锁再锁就对。
+    /// 3 秒把窗口压到 3 秒以内；读一个几 KB 的 plist 开销可以忽略。
+    static func startWatchdog() {
+        DispatchQueue.main.async {
+            guard watchdogTimer == nil else { return }
+            let t = Timer(timeInterval: 3, repeats: true) { _ in
+                watchdogCheck()
+            }
+            t.tolerance = 1
+            RunLoop.main.add(t, forMode: .common)
+            watchdogTimer = t
+            // 锁屏通知兜底：系统发出「即将锁屏」时再抢写一次，赶在那一帧渲染前。
+            // 注意这些通知**可能**在锁屏画面渲染之后才到（见 watchLockScreen），
+            // 所以只是尽力而为，不保证一定赶上。
+            let dnc = DistributedNotificationCenter.default()
+            if lockObserver == nil {
+                lockObserver = dnc.addObserver(
+                    forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+                ) { _ in
+                    watchdogCheck(force: true)
+                }
+            }
+        }
+    }
+
+    static func stopWatchdog() {
+        DispatchQueue.main.async {
+            watchdogTimer?.invalidate()
+            watchdogTimer = nil
+            if let o = lockObserver {
+                DistributedNotificationCenter.default().removeObserver(o)
+                lockObserver = nil
+            }
+        }
+    }
+
+    private static var lockObserver: NSObjectProtocol?
+
+    private static func watchdogCheck(force: Bool = false) {
+        latestLock.lock()
+        let want = desiredLockFrame
+        latestLock.unlock()
+        guard let want else { return }
+        guard let data = try? Data(contentsOf: wallpaperIndexURL),
+              let root = (try? PropertyListSerialization.propertyList(
+                from: data, options: [], format: nil)) as? [String: Any] else { return }
+        let target = want.lastPathComponent
+
+        // 两个 Idle 段：任意一个不是目标就重写（系统只写回其中一个也要修）
+        var anyIdle = false
+        var allMatch = true
+        for sec in ["AllSpacesAndDisplays", "SystemDefault"] {
+            guard let idle = (root[sec] as? [String: Any])?["Idle"] as? [String: Any] else { continue }
+            anyIdle = true
+            if idleScreenshotName(idle) != target { allMatch = false }
+        }
+        guard anyIdle, !allMatch else {
+            watchdogRetries = 0
+            return
+        }
+        // 真的被写走了 → 补写（节流：至少隔 8 秒一次，避免和系统互抢）。
+        // 锁屏通知触发时 force=true，跳过节流——那一下最重要，不能等。
+        if !force {
+            guard Date().timeIntervalSince(lastWatchdogCheck) > 8 else { return }
+        }
+        lastWatchdogCheck = Date()
+        watchdogRetries += 1
+        guard watchdogRetries <= 25 else {
+            // 一直修不好：不再折腾，下一次切壁纸会重新开始
+            return
+        }
+        applyLockScreenFrame(want)
+        // 异步确认一次：如果系统又覆盖回去，下一轮（12 秒后）还会看到并再修
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            guard let again = try? Data(contentsOf: wallpaperIndexURL),
+                  let r2 = (try? PropertyListSerialization.propertyList(
+                    from: again, options: [], format: nil)) as? [String: Any] else { return }
+            var ok = true
+            for sec in ["AllSpacesAndDisplays", "SystemDefault"] {
+                if let idle = (r2[sec] as? [String: Any])?["Idle"] as? [String: Any] {
+                    if idleScreenshotName(idle) != target { ok = false }
+                }
+            }
+            if ok { watchdogRetries = 0 }
+        }
+    }
+
+    /// 从某个 Idle 段里取出指向的文件名（和 screenshotNameFromIdle 同一套解码，
+    /// 只是按「单个段」看，不只看第一个匹配段）。
+    private static func idleScreenshotName(_ idle: [String: Any]) -> String? {
+        guard let ch = ((idle["Content"] as? [String: Any])?["Choices"] as? [[String: Any]])?.first,
+              let cfg = ch["Configuration"] as? Data,
+              let inner = (try? PropertyListSerialization.propertyList(
+                from: cfg, options: [], format: nil)) as? [String: Any],
+              let u = inner["url"] as? [String: Any],
+              let rel = u["relative"] as? String else { return nil }
+        let path = rel.replacingOccurrences(of: "file://", with: "")
+            .removingPercentEncoding ?? rel
+        return (path as NSString).lastPathComponent
     }
 }
